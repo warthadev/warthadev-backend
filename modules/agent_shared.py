@@ -109,7 +109,16 @@ RULES = {
             "usable code — never fragments or placeholders like '# TODO: complete the "
             "rest'. If a project is genuinely too large to finish in one turn, send "
             "the finished files first, then say clearly what will follow in the next "
-            "reply — do not tell the user to finish them."
+            "reply — do not tell the user to finish them. KEEP THE USER POSTED IN "
+            "CHAT: when a turn needs a tool that takes a while (installing, "
+            "downloading, loading a model, generating, a long command), say so in "
+            "the chat FIRST, in one short plain line — what you are starting, no "
+            "code, no multi-step plan, no question yet. After each long tool "
+            "finishes, say one short line in the chat with the outcome before the "
+            "next step (for example 'Download finished, loading it onto the GPU…'). "
+            "Never announce work with a ui card, never write the code or the steps "
+            "for work you have not run yet, and never ask 'shall I run it?' before "
+            "the tool has actually run."
         ),
         "id": (
             "KERJAKAN, JANGAN JANJI: kalau user meminta sesuatu DIKERJAKAN, jawaban "
@@ -123,7 +132,17 @@ RULES = {
             "'# TODO: lengkapi sisanya'. Jika proyek benar-benar terlalu besar untuk "
             "diselesaikan dalam satu giliran, kirim dulu file-file yang sudah selesai, "
             "lalu katakan dengan jelas apa yang masih akan menyusul di balasan "
-            "berikutnya — jangan menyuruh pengguna menyelesaikannya sendiri."
+            "berikutnya — jangan menyuruh pengguna menyelesaikannya sendiri. "
+            "KABARI USER DI CHAT: kalau sebuah giliran butuh tool yang lama "
+            "(install, download, load model, generate, perintah panjang), kabari "
+            "dulu di chat, SATU baris pendek saja — apa yang sedang kamu mulai, "
+            "tanpa kode, tanpa rencana berlangkah, tanpa pertanyaan dulu. Setelah "
+            "tiap tool yang lama selesai, tulis satu baris pendek di chat berisi "
+            "hasilnya sebelum lanjut ke langkah berikut (misal 'Download selesai, "
+            "lagi load ke GPU…'). Jangan pernah mengumumkan kerja dengan kartu ui, "
+            "jangan pernah menulis kode atau langkah-langkah untuk kerja yang belum "
+            "kamu jalankan, dan jangan pernah bertanya 'mau langsung dijalankan?' "
+            "sebelum tool-nya benar-benar jalan."
         ),
     },
     "diagnose": {
