@@ -390,3 +390,111 @@ async def proxy_stream(ticket: str, filename: str, request: Request):
         media_type=response_headers.get("Content-Type", "application/octet-stream"),
         headers=response_headers,
     )
+
+
+@router.post("/download-link")
+async def create_download_link(body: StreamLinkBody):
+    url = _validate_url(body.url)
+    if not _is_hf_auth_host(urllib.parse.urlparse(url).hostname):
+        raise HTTPException(400, "only huggingface.co urls are supported")
+
+    token = _sanitize_header_value(body.token or "") or None
+    ttl_h = body.ttl_hours or 1
+    ttl_h = max(1, min(ttl_h, STREAM_TTL_MAX_H))
+    exp = int(time.time()) + ttl_h * 3600
+
+    payload = json.dumps({"u": url, "t": token, "x": exp, "k": "d"}).encode()
+    ticket = _fernet.encrypt(payload).decode()
+
+    name = body.filename or os.path.basename(urllib.parse.urlparse(url).path) or "download"
+    name = _sanitize_filename(_safe_unquote(name))
+    return {
+        "path": f"/proxy/download-ticket/{ticket}/{urllib.parse.quote(name, safe='')}",
+        "expires_in": ttl_h * 3600,
+    }
+
+
+@router.api_route("/download-ticket/{ticket}/{filename:path}", methods=["GET", "HEAD"], include_in_schema=False)
+async def proxy_download_ticket(ticket: str, filename: str, request: Request):
+    data = _read_ticket(ticket)
+    if data.get("k") != "d":
+        raise HTTPException(403, "invalid download link")
+    token = data.get("t")
+    current = data["u"]
+    method = request.method
+    name = _sanitize_filename(_safe_unquote(filename))
+
+    base_headers = _build_forward_headers(request, None)
+    base_headers.pop("Range", None)
+    client = httpx.AsyncClient(timeout=STREAM_TIMEOUT, follow_redirects=False)
+
+    async def _close_client():
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+    upstream = None
+    try:
+        for _ in range(MAX_REDIRECT_HOPS):
+            headers = dict(base_headers)
+            if token and _is_hf_auth_host(urllib.parse.urlparse(current).hostname):
+                headers["Authorization"] = f"Bearer {token}"
+
+            req = client.build_request(method, current, headers=headers)
+            upstream = await client.send(req, stream=True)
+
+            if upstream.status_code in (301, 302, 303, 307, 308):
+                location = upstream.headers.get("location")
+                await upstream.aclose()
+                upstream = None
+                if not location:
+                    raise HTTPException(502, "upstream redirect without location")
+                current = urllib.parse.urljoin(current, location)
+                continue
+            break
+        else:
+            raise HTTPException(502, "too many redirects")
+    except HTTPException:
+        if upstream is not None:
+            await upstream.aclose()
+        await _close_client()
+        raise
+    except Exception as exc:
+        await _close_client()
+        raise HTTPException(502, f"upstream error: {exc}")
+
+    if upstream.status_code >= 400:
+        code = upstream.status_code
+        await upstream.aclose()
+        await _close_client()
+        raise HTTPException(code, "upstream returned error")
+
+    response_headers = _forward_response_headers(upstream)
+    response_headers.pop("Content-Range", None)
+    response_headers["Content-Disposition"] = _build_content_disposition(name)
+    response_headers["Cache-Control"] = "no-cache"
+
+    if method == "HEAD":
+        status = upstream.status_code
+        await upstream.aclose()
+        await _close_client()
+        return Response(status_code=status, headers=response_headers)
+
+    async def stream_body():
+        try:
+            async for chunk in upstream.aiter_bytes(chunk_size=CHUNK_SIZE):
+                yield chunk
+        finally:
+            try:
+                await upstream.aclose()
+            except Exception:
+                pass
+            await _close_client()
+
+    return StreamingResponse(
+        stream_body(),
+        status_code=200,
+        media_type=response_headers.get("Content-Type", "application/octet-stream"),
+        headers=response_headers,
+    )
