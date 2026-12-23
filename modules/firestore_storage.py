@@ -134,13 +134,3 @@ def delete_file(chat_id: int, message_id: int):
         print(f"Error deleting file {chat_id}_{message_id}: {e}")
 
 
-def get_all_chats_with_files() -> List[int]:
-    db = _ensure_db()
-    docs = db.collection("telegram_files").select(["chatId"]).stream()
-    chat_ids = set()
-    for doc in docs:
-        data = doc.to_dict()
-        chat_id = data.get("chatId")
-        if chat_id is not None:
-            chat_ids.add(chat_id)
-    return list(chat_ids)

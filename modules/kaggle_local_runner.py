@@ -1,12 +1,4 @@
 # modules/kaggle_local_runner.py
-# Push & reuse a single per-user GPU Kaggle kernel that runs the local LLM
-# (llama-server + agent tool loop) from the user's private "Media AI Local" dataset.
-#
-# This mirrors modules/kaggle_runner.py (used by the Downloader), but:
-#   - enable_gpu=True (the Downloader worker never needed a GPU)
-#   - dataset_sources points at the user's own local-model dataset
-#   - there is no job queue: one session_id == one long-lived chat connection,
-#     so we only ever need to know "is this user's worker already booted/alive".
 import asyncio
 import hashlib
 import json
@@ -25,32 +17,21 @@ logger = logging.getLogger("kaggle_local_runner")
 _WORKER_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "workerlocal.py")
 _STATE_FILE = os.environ.get("KAGGLE_LOCAL_WORKER_STATE_FILE", "/tmp/wartha-kaggle-local-workers.json")
 
-# Model gguf + llama.cpp binaries disiapkan di dataset privat milik user sendiri.
-# Override lewat env var kalau slug dataset-nya beda.
-LOCAL_MODEL_DATASET = os.environ.get("KAGGLE_LOCAL_MODEL_DATASET", "")  # "" => wajib dikirim oleh caller
-# Paket dokumen/media offline yang sama dengan worker downloader (wheels/ + deb/).
-# Dipasang di workerlocal saat boot, terisolasi, supaya numpy/pillow bawaan Kaggle tidak tertimpa.
+LOCAL_MODEL_DATASET = os.environ.get("KAGGLE_LOCAL_MODEL_DATASET", "")
 _PUBLIC_PACKAGE_DATASET = os.environ.get(
     "KAGGLE_MEDIA_OFFLINE_DATASET",
     "herbanuwarthakusuma/media-offline-pkgs",
 ).strip()
 
-# Boot GPU + load model 9B jauh lebih lama daripada boot worker downloader (CPU-only).
 HEARTBEAT_TTL_SECONDS = int(os.environ.get("KAGGLE_LOCAL_WORKER_HEARTBEAT_TTL", "40"))
 BOOT_GRACE_SECONDS = int(os.environ.get("KAGGLE_LOCAL_WORKER_BOOT_GRACE", "420"))
 
-# Worker Kaggle tidak punya batas idle dari aplikasi: dia hidup selama Kaggle
-# membiarkan kernel jalan, dan hanya mati kalau user menekan Stop, sesinya
-# hilang, error, atau Kaggle sendiri yang mengakhiri kernel.
-# Setelah adopsi worker yang masih jalan di Kaggle (mis. backend baru bangun dari tidur),
-# beri waktu singkat sampai heartbeat-nya masuk lagi.
 ADOPT_GRACE_SECONDS = 60
 
 _push_locks: Dict[str, threading.Lock] = {}
 _push_locks_guard = threading.Lock()
 
 _state_lock = threading.Lock()
-# owner_uid -> {"session_id", "last_heartbeat", "last_push", "status", "model_id", "error"}
 _worker_states: Dict[str, Dict[str, Any]] = {}
 
 
@@ -107,7 +88,6 @@ def _is_worker_active_unlocked(entry: Dict[str, Any], now: float) -> bool:
 
 
 def active_session_for(owner_uid: str) -> Optional[str]:
-    """Return the still-alive session_id for this user, or None."""
     now = time.time()
     with _state_lock:
         entry = _worker_states.get(owner_uid)
@@ -121,13 +101,6 @@ def local_kernel_slug(owner_uid: str) -> str:
 
 
 def worker_snapshot(owner_uid: str) -> Dict[str, Any]:
-    """State yang SUDAH dikoreksi terhadap heartbeat.
-
-    Status mentah ("ready"/"booting") hanya benar selama worker masih
-    heartbeat. Begitu Kaggle idle/sleep/berhenti, heartbeat putus, jadi:
-      - ready   + heartbeat putus          -> offline  (worker berhenti)
-      - booting + lewat BOOT_GRACE / mati  -> error    (gagal boot)
-    """
     now = time.time()
     with _state_lock:
         entry = _get_entry_unlocked(owner_uid)
@@ -147,7 +120,7 @@ def worker_snapshot(owner_uid: str) -> Dict[str, Any]:
                     "GPU and internet), or the kernel failed to start."
                 )
             elif raw not in ("error", "offline"):
-                status = "offline"  # termasuk "stopping" yang heartbeat-nya sudah putus
+                status = "offline"
         return {
             "session_id": entry.get("session_id"),
             "alive": alive,
@@ -163,8 +136,6 @@ def worker_snapshot(owner_uid: str) -> Dict[str, Any]:
 
 
 def adopt_running_worker(owner_uid: str, session_id: str) -> None:
-    """Kernel masih jalan di Kaggle dan sesinya masih dikenal backend, tapi heartbeat belum masuk lagi
-    (mis. backend baru bangun / restart). Jangan push kernel baru: tunggu heartbeat worker yang lama."""
     with _state_lock:
         entry = _get_entry_unlocked(owner_uid)
         entry["session_id"] = session_id
@@ -179,7 +150,6 @@ def adopt_running_worker(owner_uid: str, session_id: str) -> None:
 
 
 def mark_restarting_model(owner_uid: str) -> None:
-    """Restart di tempat: worker yang sama memuat ulang model, tanpa kernel Kaggle baru."""
     with _state_lock:
         entry = _get_entry_unlocked(owner_uid)
         entry["status"] = "booting"
@@ -187,7 +157,7 @@ def mark_restarting_model(owner_uid: str) -> None:
         entry["model_id"] = None
         entry["error"] = None
         entry["activity"] = None
-        entry["last_push"] = time.time()  # dipakai untuk hitung boot_elapsed & grace
+        entry["last_push"] = time.time()
     _persist_worker_states()
 
 
@@ -203,7 +173,6 @@ def mark_stopping(owner_uid: str) -> None:
 
 
 def touch_worker(owner_uid: str, session_id: Optional[str] = None) -> None:
-    """Called whenever the Kaggle worker heartbeats / polls."""
     if not owner_uid:
         return
     with _state_lock:
@@ -235,23 +204,18 @@ def set_worker_status(owner_uid: str, *, status: str, model_id: Optional[str] = 
 
 
 def set_worker_activity(owner_uid: str, activity: Optional[str]) -> None:
-    """Update only the live activity line shown in the chat while a job runs."""
     if not owner_uid:
         return
     with _state_lock:
         entry = _get_entry_unlocked(owner_uid)
         entry["activity"] = activity
-    # Do not persist every keystroke of activity to disk.
 
 
-# --- Live step log (proses berpikir / tool) untuk tampilan chat -------------------------
-# Hanya di memori: tidak ditulis ke disk. Direset setiap pesan chat baru masuk.
 _ACTIVITY_MAX_STEPS = 150
 _ACTIVITY_FIELD_LIMITS = {"id": 24, "tool": 40, "title": 160, "detail": 200, "output": 1500}
 _ACTIVITY_KINDS = {"thinking", "tool", "info"}
 _ACTIVITY_STATUSES = {"running", "done", "error"}
 _activity_logs: Dict[str, Dict[str, Any]] = {}
-# Sapaan pembuka dari worker untuk chat yang sedang berjalan (1 pesan per chat).
 _worker_openings: Dict[str, str] = {}
 
 
@@ -264,7 +228,6 @@ def reset_activity_log(owner_uid: str) -> None:
 
 
 def set_worker_opening(owner_uid: str, text: Optional[str]) -> None:
-    """Simpan sapaan pembuka dari worker untuk chat yang sedang berjalan."""
     if not owner_uid:
         return
     text = (text or "").strip()[:600]
@@ -282,7 +245,6 @@ def get_worker_opening(owner_uid: str) -> Optional[str]:
 
 
 def upsert_activity_step(owner_uid: str, step: Dict[str, Any]) -> None:
-    """Tambah langkah baru, atau perbarui langkah dengan id yang sama (status/hasil)."""
     if not owner_uid or not isinstance(step, dict):
         return
     step_id = str(step.get("id") or "").strip()[: _ACTIVITY_FIELD_LIMITS["id"]]
@@ -314,7 +276,7 @@ def get_activity_log(owner_uid: str, since: int = 0) -> Dict[str, Any]:
     with _state_lock:
         log = _activity_logs.get(owner_uid) or {"seq": 0, "steps": []}
         seq = int(log["seq"])
-        if since > seq:  # log sudah direset (pesan baru) -> kirim ulang dari awal
+        if since > seq:
             since = 0
         return {"seq": seq, "steps": [dict(item) for item in log["steps"] if item["seq"] > since]}
 
@@ -484,7 +446,7 @@ def _kernel_status_sync(owner_uid: str, credentials: Dict[str, str]) -> Dict[str
             state = "unknown"
         failure = re.search(r'failure\w*\s*[:=]?\s*"?([^"\n]+)', output, re.IGNORECASE)
         return {"state": state, "detail": (failure.group(1).strip() if failure else None)}
-    except Exception as exc:  # status check is best-effort
+    except Exception as exc:
         logger.warning("kaggle local status check failed type=%s", type(exc).__name__)
         return {"state": "unknown", "detail": None}
     finally:
@@ -492,8 +454,6 @@ def _kernel_status_sync(owner_uid: str, credentials: Dict[str, str]) -> Dict[str
 
 
 async def kernel_status(owner_uid: str, credentials: Dict[str, str], fresh: bool = False) -> Dict[str, Any]:
-    """Status asli kernel di Kaggle (running/queued/complete/error/cancelled), di-cache 15 dtk.
-    fresh=True melewati cache: dipakai sebelum memutuskan membuat worker baru."""
     now = time.time()
     cached = _kernel_status_cache.get(owner_uid)
     if not fresh and cached and now - cached["at"] < KERNEL_STATUS_CACHE_SECONDS:
@@ -508,7 +468,6 @@ DATASET_CACHE_SECONDS = 60
 
 
 def _dataset_access_sync(credentials: Dict[str, str], dataset_slug: str) -> Dict[str, Any]:
-    """Can THIS Kaggle account see the model dataset? ready | forbidden | not_found | unknown."""
     username = str(credentials.get("username") or "").strip()
     api_token = str(credentials.get("api_token") or "").strip()
     if not username or not api_token or "/" not in (dataset_slug or ""):
@@ -534,7 +493,7 @@ def _dataset_access_sync(credentials: Dict[str, str], dataset_slug: str) -> Dict
         if "404" in low or "not found" in low:
             return {"state": "not_found", "detail": None}
         return {"state": "unknown", "detail": output[-200:] or None}
-    except Exception as exc:  # best-effort; never block the user on a failed check
+    except Exception as exc:
         logger.warning("kaggle dataset check failed type=%s", type(exc).__name__)
         return {"state": "unknown", "detail": None}
     finally:

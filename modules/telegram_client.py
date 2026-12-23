@@ -123,9 +123,3 @@ async def disconnect_client(session_string: str):
             _client_locks.pop(session_string, None)
 
 
-async def disconnect_all():
-    async with _get_registry_lock():
-        sessions = list(_clients.keys())
-
-    for session_string in sessions:
-        await disconnect_client(session_string)

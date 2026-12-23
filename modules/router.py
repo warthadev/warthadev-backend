@@ -1,10 +1,11 @@
-from fastapi import APIRouter, Request
+# modules/router.py
+from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
 router = APIRouter(prefix="/router", tags=["router"])
 
 
-async def _forward(request: Request, path: str, method: str) -> JSONResponse:
+def _disabled() -> JSONResponse:
     return JSONResponse(
         status_code=410,
         content={
@@ -14,10 +15,10 @@ async def _forward(request: Request, path: str, method: str) -> JSONResponse:
 
 
 @router.get("/models")
-async def models(request: Request):
-    return await _forward(request, "models", "GET")
+async def models():
+    return _disabled()
 
 
 @router.post("/chat/completions")
-async def chat_completions(request: Request):
-    return await _forward(request, "chat/completions", "POST")
+async def chat_completions():
+    return _disabled()

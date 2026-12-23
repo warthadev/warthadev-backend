@@ -3,8 +3,6 @@ uvicorn[standard]
 pydantic
 yt-dlp
 requests
-python-multipart
-starlette
 telethon
 cachetools
 firebase-admin
@@ -12,9 +10,5 @@ aiohttp
 httpx
 huggingface_hub
 cryptography
-mutagen
-Pillow
 beautifulsoup4
-gdown
 kaggle
-six

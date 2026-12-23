@@ -1,20 +1,7 @@
 #!/usr/bin/env python3
-"""Regenerate the shared blocks in workerlocal.py from modules/agent_shared.py.
-
-The worker runs as ONE self-contained file on a Kaggle kernel and cannot import
-backend modules, so the shared definitions (rules, tool schemas, context-note
-builder, tool-loop policy helpers) are copied into workerlocal.py as literals
-between SHARED-BEGIN / SHARED-END markers. Edit the canonical definitions in
-modules/agent_shared.py and re-run this script — never hand-edit the generated
-block. Re-running must produce no diff; that is the drift check.
-
-Usage:  python3 scripts/sync_worker_shared.py [--check]
-  --check: exit 1 if the worker is out of sync (for CI), without writing.
-"""
-
+# scripts/sync_worker_shared.py
 import argparse
 import inspect
-import json
 import os
 import sys
 
@@ -25,12 +12,8 @@ from modules import agent_shared as S  # noqa: E402
 
 WORKER_PATH = os.path.join(REPO, "workerlocal.py")
 
-# Worker's rule order in build_system_prompt (same rules as the cloud, the
-# order the worker's prompt was already built in).
 WORKER_RULE_ORDER = ["natural", "act", "diagnose", "continue", "verify"]
 
-# Policy helpers copied verbatim (source) from agent_shared — they only use
-# json/re/time plus the constants below, so they run standalone in the worker.
 HELPER_NAMES = [
     "_short_preview",
     "tool_call_signature",
@@ -55,11 +38,6 @@ END = "# SHARED-END"
 def _render_block():
     parts = []
     parts.append(BEGIN)
-    parts.append("# Generated from modules/agent_shared.py by scripts/sync_worker_shared.py.")
-    parts.append("# DO NOT EDIT BY HAND — edit agent_shared.py and re-run the script.")
-    parts.append("# The worker is pushed to Kaggle as one file and cannot import backend modules,")
-    parts.append("# so the shared definitions live here as generated literals.")
-    parts.append("")
     parts.append(f"TOOL_RESULT_LIMIT = {S.TOOL_RESULT_LIMIT}")
     parts.append(f"TOOL_CALL_SIG_LIMIT = {S.TOOL_CALL_SIG_LIMIT}")
     parts.append(f"TOOL_REPEAT_PREVIEW_CHARS = {S.TOOL_REPEAT_PREVIEW_CHARS}")
@@ -70,8 +48,6 @@ def _render_block():
     parts.append(f"SHARED_RULE_ORDER_ID = {WORKER_RULE_ORDER!r}")
     parts.append("")
     parts.append("def _shared_rules_text():")
-    parts.append('    """The shared rules as one prompt block, worker order, single-newline')
-    parts.append('    separator — exactly how the worker prompt was already built."""')
     parts.append('    return "\\n".join(SHARED_RULES_ID[name] for name in SHARED_RULE_ORDER_ID)')
     parts.append("")
     parts.append(f"TOOLS = {S.tools_for('id')!r}")
@@ -89,7 +65,6 @@ def _replace_region(text, block):
         start = text.index(BEGIN)
         end = text.index(END) + len(END)
         return text[:start] + block + text[end:]
-    # First run: no markers yet — replace the old _DELIVER_SYSTEM_HINT + TOOLS span.
     lines = text.split("\n")
     start = next(i for i, l in enumerate(lines) if l.startswith("_DELIVER_SYSTEM_HINT = ("))
     tools_start = next(i for i, l in enumerate(lines) if l.startswith("TOOLS = ["))

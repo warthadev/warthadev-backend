@@ -1,5 +1,4 @@
 # modules/kaggle_runner.py
-# Manage a single reusable per-user Kaggle worker with session queueing and heartbeat tracking.
 import asyncio
 import hashlib
 import json
@@ -18,8 +17,6 @@ _WORKER_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 _PUBLIC_PACKAGE_DATASET = "herbanuwarthakusuma/media-offline-pkgs"
 _STATE_FILE = os.environ.get("KAGGLE_WORKER_STATE_FILE", "/tmp/wartha-kaggle-workers.json")
 
-# Heartbeat dianggap hidup jika ada ping dalam 35 detik terakhir;
-# boot grace period 90 detik setelah `kaggle kernels push` sebelum ping pertama masuk.
 HEARTBEAT_TTL_SECONDS = int(os.environ.get("KAGGLE_WORKER_HEARTBEAT_TTL", "35"))
 BOOT_GRACE_SECONDS = int(os.environ.get("KAGGLE_WORKER_BOOT_GRACE", "90"))
 
@@ -81,7 +78,6 @@ def _is_worker_active_unlocked(entry: Dict[str, Any], now: float) -> bool:
 
 
 def touch_worker(owner_uid: str, session_id: Optional[str] = None) -> None:
-    """Update heartbeat timestamp when the running Kaggle worker polls or reports progress."""
     if not owner_uid:
         return
     now = time.time()
@@ -90,7 +86,6 @@ def touch_worker(owner_uid: str, session_id: Optional[str] = None) -> None:
         entry["last_heartbeat"] = now
         if session_id:
             entry["active_session_id"] = session_id
-            # Hapus dari queue jika sesi ini sudah mulai diambil oleh worker
             entry["queue"] = [
                 item for item in entry["queue"]
                 if str(item.get("session_id") or "") != session_id
@@ -103,10 +98,6 @@ def pop_next_session(
     current_session_id: Optional[str] = None,
     closing: bool = False,
 ) -> Optional[Dict[str, str]]:
-    """
-    Dipanggil worker saat idle / selesai task untuk mengambil sesi berikutnya.
-    Jika `closing=True` dan antrean kosong, worker ditandai offline secara atomik.
-    """
     if not owner_uid:
         return None
     now = time.time()
@@ -139,7 +130,6 @@ def pop_next_session(
 
 
 def _push_lock_for(owner_uid: str) -> threading.Lock:
-    """One lock per account: pushes of different users run in parallel, same user stays serial."""
     with _push_locks_guard:
         lock = _push_locks.get(owner_uid)
         if lock is None:
@@ -148,7 +138,6 @@ def _push_lock_for(owner_uid: str) -> threading.Lock:
 
 
 def kaggle_enabled() -> bool:
-    """Report whether the executable worker prerequisites exist, not global credentials."""
     return bool(shutil.which("kaggle") and os.path.isfile(_WORKER_PATH))
 
 
@@ -164,7 +153,6 @@ def _push_sync(
     if not username or not api_token:
         return {"ok": False, "error": "Kaggle credentials are not configured for this account"}
 
-    # Satu slug tetap per user agar tidak pernah membuat notebook baru berulang kali
     uid_slug = hashlib.sha256(owner_uid.encode("utf-8")).hexdigest()[:10]
     slug = f"wartha-worker-{uid_slug}"
 
@@ -178,8 +166,6 @@ def _push_sync(
                 active_worker = True
                 active_sid = str(entry.get("active_session_id") or "")
                 if active_sid != session_id:
-                    # Masukkan ke antrean worker yang sedang aktif/booting tanpa push ulang.
-                    # Jangan persist di dalam _state_lock: _persist_worker_states mengambil lock yang sama.
                     entry["queue"] = [
                         item for item in entry["queue"]
                         if str(item.get("session_id") or "") != session_id

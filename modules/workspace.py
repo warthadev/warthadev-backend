@@ -1,4 +1,4 @@
-"""Firebase-authenticated proxy for per-user agent workspaces."""
+# modules/workspace.py
 from __future__ import annotations
 
 import functools
@@ -8,7 +8,6 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Query
-from fastapi.responses import JSONResponse
 from firebase_admin import auth
 from pydantic import BaseModel, Field
 
@@ -64,7 +63,6 @@ def _claims(authorization: str | None) -> dict[str, Any]:
 
 @functools.lru_cache(maxsize=1)
 def _verified_owner_uid() -> str:
-    """Resolve the explicitly pinned owner UID and fail closed on identity mismatch."""
     configured_uid = os.getenv("AGENT_OWNER_UID", "").strip()
     if not configured_uid:
         logger.warning("Owner UID is not configured")

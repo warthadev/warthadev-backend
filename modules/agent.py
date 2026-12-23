@@ -1,8 +1,7 @@
-# /warthadev-backend/modules/agent.py
+# modules/agent.py
 import asyncio
 import base64
 import binascii
-import hashlib
 import json
 import logging
 import os
@@ -35,7 +34,6 @@ class AgentKeyPayload(BaseModel):
     provider: str = Field(min_length=1, max_length=80)
     base_url: str = Field(default="", max_length=2048)
     api_key: str | None = Field(default=None, max_length=500)
-    # Accepted for compatibility with older clients; model choice is per chat.
     model: str | None = Field(default=None, max_length=200)
 
 
@@ -48,12 +46,9 @@ class AgentChatPayload(BaseModel):
     prompt: str = Field(min_length=1)
     provider: str = Field(default=OPENROUTER_PROVIDER, min_length=1, max_length=80)
     model: str | None = Field(default=None, max_length=200)
-    # Kept in the request schema for compatibility, but no search/tools are sent upstream.
     web_search: bool = False
     search_query: str = Field(default="", max_length=500)
     timezone: str = Field(default="Asia/Jakarta", max_length=64)
-    # Konteks user (zona waktu + waktu lokal + locale), sama seperti yang dikirim
-    # AI Local di tiap chat. Dipakai untuk catatan [CURRENT CONTEXT] di bawah.
     context: dict[str, Any] | None = None
     history: list[dict[str, Any]] = Field(default_factory=list, max_length=40)
     images: list[AgentImagePayload] = Field(default_factory=list, max_length=12)
@@ -130,12 +125,7 @@ def _normalize_provider(provider: str) -> str:
     return normalized
 
 
-def _fingerprint(value: str) -> str:
-    return hashlib.sha256(value.encode()).hexdigest()[:12]
-
-
 def _get_key_record(user_id: str, provider: str) -> dict[str, Any] | None:
-    """Load a key from users/{uid}, migrating older per-user formats without exposing it."""
     user_reference = _user_doc(user_id)
     user_snapshot = user_reference.get()
     user_data = user_snapshot.to_dict() if user_snapshot.exists else {}
@@ -145,10 +135,6 @@ def _get_key_record(user_id: str, provider: str) -> dict[str, Any] | None:
     if isinstance(record, dict):
         return record
     return None
-
-
-def _set_key_record(user_id: str, provider: str, record: dict[str, Any]) -> None:
-    _user_doc(user_id).set({"agentKeys": {provider: record}}, merge=True)
 
 
 def _delete_key_record(user_id: str, provider: str) -> None:
@@ -162,7 +148,6 @@ def _delete_key_record(user_id: str, provider: str) -> None:
 
 
 def _delete_legacy_router_config(user_id: str) -> None:
-    """Remove this user's former plaintext legacy fields after an OpenRouter key is saved."""
     user_reference = _user_doc(user_id)
     snapshot = user_reference.get()
     user_data = snapshot.to_dict() if snapshot.exists else {}
@@ -187,8 +172,6 @@ def _saved_openrouter_credentials(user_id: str) -> tuple[str, dict[str, Any]] | 
             raise HTTPException(status_code=500, detail="Stored OpenRouter key is invalid") from exc
         return api_key, record
 
-    # During replacement, keep using the previous value until the new plaintext
-    # value has been written and read back successfully.
     previous_key = record.get("previousApiKey")
     if isinstance(previous_key, str) and previous_key:
         return previous_key, record
@@ -199,13 +182,10 @@ def _saved_openrouter_credentials(user_id: str) -> tuple[str, dict[str, Any]] | 
 
 
 def _persist_openrouter_plaintext_key(user_id: str, api_key: str, previous_record: dict[str, Any] | None) -> None:
-    """Stage, read back, activate, read back, then remove legacy ciphertext."""
     user_reference = _user_doc(user_id)
     path = f"agentKeys.{OPENROUTER_PROVIDER}"
     record = previous_record if isinstance(previous_record, dict) else {}
 
-    # The candidate is written separately so a failed write/readback leaves the
-    # currently active encrypted or plaintext key untouched.
     user_reference.set({"agentKeys": {OPENROUTER_PROVIDER: {"pendingApiKey": api_key}}}, merge=True)
     staged_snapshot = user_reference.get()
     staged_data = staged_snapshot.to_dict() if staged_snapshot.exists else {}
@@ -229,8 +209,6 @@ def _persist_openrouter_plaintext_key(user_id: str, api_key: str, previous_recor
     if not isinstance(active_record, dict) or active_record.get("apiKey") != api_key:
         raise HTTPException(status_code=500, detail="OpenRouter key readback failed; the previous key was retained")
 
-    # Only now is the new value confirmed in the active field. Remove the old
-    # encrypted/backup fields without touching any other account data.
     user_reference.update({
         f"{path}.encryptedKey": firestore.DELETE_FIELD,
         f"{path}.previousApiKey": firestore.DELETE_FIELD,
@@ -308,7 +286,6 @@ def _raise_router_http_error(response: RouterHTTPResponse, action: str) -> None:
 
 
 def _extract_models(payload: Any) -> list[dict[str, Any]]:
-    """Extract model IDs and documented capability metadata from an OpenAI-compatible catalog."""
     if isinstance(payload, list):
         result: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -393,8 +370,6 @@ async def _fetch_openrouter_models(api_key: str) -> list[dict[str, Any]]:
 
 
 async def _verify_openrouter_authentication(api_key: str) -> None:
-    # The public models endpoint returns 200 even for invalid keys, so it cannot
-    # authenticate a credential. /key requires an accepted API key.
     response = await _router_request("GET", OPENROUTER_API_BASE_URL, "key", api_key)
     _raise_router_http_error(response, "key verification")
     try:
@@ -418,19 +393,10 @@ def _chat_message_content(prompt: str, images: list[dict[str, str]]) -> str | li
 
 
 def _build_context_note(context: dict[str, Any] | None) -> str | None:
-    """[CURRENT CONTEXT] note — built by the shared builder in agent_shared,
-    the same one the Kaggle worker uses for its [KONTEKS SAAT INI] note, so
-    both agents get the real time/date and their identity from the same
-    definition."""
-    return agent_shared.build_context_note(context, lang="en", side="cloud")
+    return agent_shared.build_context_note(context, side="cloud")
 
 
 def _with_memory_context(payload: AgentChatPayload, user_id: str) -> None:
-    """Merge the user's saved instructions + memories into the chat context
-    (one Firestore read per chat; never fails the chat). The frontend never
-    sends the ai_instructions/ai_memory keys, so the merge is additive. The
-    agent's own identity comes from the model actually selected for this chat
-    (agent_model) — never from a name hard-coded anywhere."""
     base = payload.context if isinstance(payload.context, dict) else {}
     payload.context = {
         **base,
@@ -453,8 +419,6 @@ def _chat_messages(payload: AgentChatPayload, images: list[dict[str, str]]) -> l
     return messages
 
 
-
-
 @router.put("/keys")
 async def save_agent_key(payload: AgentKeyPayload, authorization: str | None = Header(default=None)):
     claims = _claims(authorization)
@@ -474,8 +438,6 @@ async def save_agent_key(payload: AgentKeyPayload, authorization: str | None = H
     await _verify_openrouter_authentication(api_key)
     models = await _fetch_openrouter_models(api_key)
     _persist_openrouter_plaintext_key(user_id, api_key, previous_record)
-    # Remove only this user's former legacy plaintext fields after verification,
-    # catalog validation, and plaintext Firestore readback have all succeeded.
     _delete_legacy_router_config(user_id)
     return {
         "success": True,
@@ -525,8 +487,6 @@ async def verify_openrouter_key(authorization: str | None = Header(default=None)
     await _verify_openrouter_authentication(api_key)
     models = await _fetch_openrouter_models(api_key)
     _persist_openrouter_plaintext_key(user_id, api_key, saved[1])
-    # Remove only this user's former legacy plaintext fields after authenticated
-    # verification, catalog success, and plaintext Firestore readback.
     _delete_legacy_router_config(user_id)
     return {
         "success": True,
@@ -559,7 +519,6 @@ class AgentMemoryEntryPayload(BaseModel):
 
 @router.get("/memory")
 def get_agent_memory(authorization: str | None = Header(default=None)):
-    """Saved instructions + memories for the Settings page."""
     user_id = str(_claims(authorization)["uid"])
     return {"success": True, "data": agent_memory.get_all(user_id)}
 
@@ -606,8 +565,6 @@ async def agent_chat(payload: AgentChatPayload, authorization: str | None = Head
     if selected_model not in {model["id"] for model in available_models}:
         raise HTTPException(status_code=403, detail="Model is not available as a free model to this account's OpenRouter key")
 
-    # Same tool-capable loop as the stream endpoint, drained to one result:
-    # the non-stream fallback used to be a plain chat with no tools at all.
     result = await _drain_plain_chat_events(payload, images, api_key, selected_model, user_id)
     return {
         "success": True,
@@ -626,9 +583,6 @@ async def agent_chat(payload: AgentChatPayload, authorization: str | None = Head
 
 
 async def _drain_plain_chat_events(payload: AgentChatPayload, images: list[dict[str, str]], api_key: str, selected_model: str, user_id: str) -> dict[str, Any]:
-    """Run the tool-capable plain chat stream and return its final result dict.
-    Lets the non-stream /agent/chat endpoint reuse the same loop (and the same
-    stuck policy, usage accounting, and fallback summary) as the stream."""
     final: dict[str, Any] | None = None
     async for chunk in _plain_chat_stream_events(payload, images, api_key, selected_model, user_id):
         if not chunk.startswith("data:"):
@@ -651,12 +605,6 @@ async def _drain_plain_chat_events(payload: AgentChatPayload, images: list[dict[
     return final
 
 
-# Tools the cloud model can use when the user's local worker is ready.
-# One canonical definition in agent_shared (the same 13 tools the worker offers,
-# English descriptions because the cloud prompt is in English). The worker's
-# copy is generated from the same definition by scripts/sync_worker_shared.py.
-# Exception: remember runs on this backend (Firestore), not on the worker,
-# so the loop offers it even when no worker is live.
 _KAGGLE_TOOLS = agent_shared.tools_for("en")
 
 _TOOL_RESULT_LIMIT = agent_shared.TOOL_RESULT_LIMIT
@@ -670,35 +618,11 @@ class _OpenRouterError(Exception):
 
 
 async def _plain_chat_stream_events(payload: AgentChatPayload, images: list[dict[str, str]], api_key: str, selected_model: str, user_id: str):
-    """No separate `warthadev-agent` runtime is configured (AGENT_RUNTIME_URL /
-    AGENT_INTERNAL_API_KEY unset) - that service has nothing to do with Kaggle and
-    is a standalone deployment. Rather than error out, stream a plain
-    OpenRouter chat completion in the same SSE event shape the frontend already
-    understands, so "AI Cloud" always behaves like a normal chat instead of
-    showing "Agent runtime is not configured".
-
-    When the user's AI Local worker is live (status ready), the model is also
-    offered the Kaggle tools: cloud thinks, the worker executes. Each tool call
-    runs on the Kaggle kernel via agent_local.run_kaggle_tool, its result comes
-    back into the model's context, and tool_call/tool_result events flow to the
-    frontend so the Process block shows the work.
-
-    The tool loop follows the same policy as the worker's run_agent_turn, from
-    the shared definitions in agent_shared: no fixed step count — the loop runs
-    until the model answers, and only forces a final text-only answer when it
-    recognizes a stuck pattern (same identical tool call after one warning, or
-    the same tool failing with the same error twice in a row). Usage is
-    accumulated across rounds (like the worker), an empty round is retried once,
-    and a turn that still ends empty falls back to a summary of the tools run —
-    never an empty error to the user."""
     messages: list[dict[str, Any]] = _chat_messages(payload, images)
     try:
         use_tools = await agent_local.local_tools_available(user_id)
     except Exception:
         use_tools = False
-    # remember runs on this backend (Firestore), not on the Kaggle worker,
-    # so it is offered even when no worker is live — the user can build
-    # memory from Cloud-only chats too.
     _remember_tool = [t for t in _KAGGLE_TOOLS if t["function"]["name"] == "remember"]
     tools: list[dict[str, Any]] | None = _KAGGLE_TOOLS if use_tools else (_remember_tool or None)
     accumulated_text = ""
@@ -714,10 +638,6 @@ async def _plain_chat_stream_events(payload: AgentChatPayload, images: list[dict
     timeout = aiohttp.ClientTimeout(total=float(os.getenv("AGENT_TIMEOUT", "210")), sock_read=120)
 
     async def one_round(holder: dict[str, Any], with_tools: bool = True):
-        """One streamed OpenRouter call. Yields token events live as they arrive
-        and stores (text, tool_calls) in holder. Tool calls are accumulated by
-        index, like the worker's _llm_call. Invalid JSON arguments are kept as a
-        parse error on the call so the loop can tell the model to resend them."""
         nonlocal accumulated_usage, result_model
         body: dict[str, Any] = {
             "model": selected_model,
@@ -848,8 +768,6 @@ async def _plain_chat_stream_events(payload: AgentChatPayload, images: list[dict
                 else:
                     try:
                         if name == "remember":
-                            # Runs here on the backend (Firestore), never on
-                            # the worker — the worker has no Firestore access.
                             saved = agent_memory.save_memory(user_id, str(args.get("text") or ""), source="ai")
                             raw_result = f"Saved memory: {saved['text']}" if saved else "Nothing saved (empty text)."
                         else:
@@ -866,8 +784,6 @@ async def _plain_chat_stream_events(payload: AgentChatPayload, images: list[dict
                             result_text = str(raw_result)
                     seen_calls[signature] = result_text
                 result_text = agent_shared.clip_tool_result(result_text, "en")
-                # Pencarian gambar: kumpulkan thumbnail-nya untuk strip gambar
-                # di chat (dikirim di event final, bukan ditempel di teks).
                 if name == "web_image_search":
                     for url in agent_shared.search_image_urls(result_text):
                         if url not in search_images and len(search_images) < 6:
@@ -926,14 +842,6 @@ async def _plain_chat_stream_events(payload: AgentChatPayload, images: list[dict
 
 @router.post("/chat/stream")
 async def agent_chat_stream(payload: AgentChatPayload, authorization: str | None = Header(default=None)):
-    """Relay the runtime's SSE stream to the browser: tokens, status, and tool
-    activity flow through as they happen instead of one final payload.
-
-    `AGENT_RUNTIME_URL`/`AGENT_INTERNAL_API_KEY` point at the separate
-    `warthadev-agent` service (its own deployment, unrelated to Kaggle). When
-    that service is not configured, this falls back to a plain streamed
-    OpenRouter chat (`_plain_chat_stream_events`) instead of failing, so
-    "AI Cloud" always works as ordinary chat even without that extra service."""
     claims = _claims(authorization)
     images = _validate_chat_images(payload.images)
     user_id = str(claims["uid"])

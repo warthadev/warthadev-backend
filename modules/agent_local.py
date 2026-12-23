@@ -1,9 +1,4 @@
 # modules/agent_local.py
-# "AI Local": bridges aiagent.tsx <-> a single per-user GPU Kaggle worker
-# (workerlocal.py). Kaggle kernels have no inbound port, so everything is a
-# job the worker polls for and reports back -- same idea as the Downloader's
-# session polling in modules/universal.py, but modelling a long-lived chat
-# connection (one session per user) instead of one-off download jobs.
 from __future__ import annotations
 
 import asyncio
@@ -30,12 +25,9 @@ from .kaggle_settings import authenticate_user, get_user_credentials
 logger = logging.getLogger("agent_local")
 router = APIRouter(prefix="/agent/local", tags=["agent-local"])
 
-# Ganti via env var kalau slug dataset model lokal lu beda.
 LOCAL_MODEL_DATASET = os.environ.get("KAGGLE_LOCAL_MODEL_DATASET", "herbanuwarthakusuma/media-ai-local")
 
-# Sesi bersifat "sliding": diperpanjang tiap heartbeat worker, jadi tidak putus di tengah idle 3-6 jam.
 SESSION_TTL_SECONDS = int(os.environ.get("AGENT_LOCAL_SESSION_TTL", str(12 * 60 * 60)))
-# Sesi disimpan ke disk supaya restart/tidur backend (mis. Render) TIDAK membuat worker Kaggle dianggap hilang.
 _SESSIONS_FILE = os.environ.get("AGENT_LOCAL_SESSIONS_FILE", "/tmp/wartha-agent-local-sessions.json")
 _PERSIST_EVERY_SECONDS = 60
 STOP_WAIT_SECONDS = 20
@@ -51,12 +43,11 @@ _last_persist_at = 0.0
 
 
 def _persist_sessions_unlocked() -> None:
-    """Tulis sesi aktif ke disk (panggil saat memegang _sessions_lock). Hanya field kecil; job tidak disimpan."""
     global _last_persist_at
     try:
         snapshot = {sid: {k: s.get(k) for k in _PERSIST_FIELDS} for sid, s in _sessions.items()}
         tmp = _SESSIONS_FILE + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # berisi worker_token -> hanya owner proses
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(snapshot, handle)
         os.replace(tmp, _SESSIONS_FILE)
@@ -98,13 +89,8 @@ class ChatImagePayload(BaseModel):
 class LocalChatPayload(BaseModel):
     prompt: str = Field(min_length=1)
     images: list[ChatImagePayload] = Field(default_factory=list, max_length=8)
-    # Bahasa tampilan yang dipakai user (id/en), diteruskan ke worker supaya
-    # label tool dan judul langkah mengikuti bahasa user.
     language: str | None = Field(default=None, max_length=8)
-    # Konteks waktu & wilayah user (zona waktu, waktu lokal, locale) dari browser.
     context: dict[str, Any] | None = None
-    # Riwayat bersama (cloud + lokal) dari frontend, supaya worker paham
-    # pembahasan yang terjadi di luar gilirannya sendiri.
     history: list[dict[str, Any]] = Field(default_factory=list, max_length=40)
 
 
@@ -124,25 +110,15 @@ class WorkerStatusPayload(BaseModel):
     status: str = Field(pattern="^(booting|ready|error|offline)$")
     model_id: str | None = None
     error: str | None = None
-    # Boot sub-phase reported by the worker while status == "booting".
     phase: str | None = Field(default=None, pattern="^(worker|packages|model)$")
-    # Live activity line while a chat/tool job is running (shown in the UI as streaming status).
     activity: str | None = Field(default=None, max_length=240)
 
 
 class WorkerActivityPayload(BaseModel):
     activity: str | None = Field(default=None, max_length=240)
-    # Satu langkah proses (berpikir / tool) untuk log yang bisa dibuka-tutup di chat.
     step: dict[str, Any] | None = None
     reset: bool = False
-    # Sapaan pembuka dari worker: ditampilkan sebagai pesan chat sebelum proses jalan.
     opening: str | None = Field(default=None, max_length=600)
-
-
-class ConnectPayload(BaseModel):
-    # Dipertahankan agar klien lama tidak error. Sekarang diabaikan: "connect" TIDAK pernah membuat worker
-    # kedua; restart/stop punya endpoint sendiri (/restart, /stop).
-    force: bool = False
 
 
 class WorkerPollPayload(BaseModel):
@@ -152,8 +128,6 @@ class WorkerPollPayload(BaseModel):
 
 
 class WorkerStreamPayload(BaseModel):
-    # Satu potongan teks live dari worker: segmen = satu panggilan model
-    # (sapaan, jawaban akhir, ...); delta = teks baru sejak potongan sebelumnya.
     job_id: str
     segment: int = 0
     delta: str = Field(default="", max_length=5000)
@@ -173,8 +147,6 @@ def _require_worker_token(session: dict[str, Any], supplied: str | None) -> None
 
 
 async def _get_session_for_uid(uid: str) -> dict[str, Any] | None:
-    """Sesi TERBARU milik uid. (Sebelumnya mengembalikan sesi pertama/lama, sehingga
-    setelah reconnect pesan masuk ke sesi lama yang tidak di-poll worker baru.)"""
     now = time.time()
     async with _sessions_lock:
         mine = [s for s in _sessions.values() if s.get("owner_uid") == uid and s.get("expires_at", 0) > now]
@@ -197,12 +169,6 @@ async def _get_session(session_id: str) -> dict[str, Any] | None:
 
 
 async def _start_or_reuse(request: Request, uid: str, credentials: dict[str, str]) -> dict[str, Any]:
-    """Satu-satunya jalur untuk menyalakan worker. Urutan:
-    1. Worker milik user masih hidup di backend -> pakai lagi.
-    2. Tanya Kaggle langsung (tanpa cache): kernel masih running/queued?
-         - sesi masih dikenal  -> adopsi (tunggu heartbeat), JANGAN push baru.
-         - sesi tidak dikenal  -> tolak; worker yatim itu mati sendiri < 1 menit, user bisa Run lagi.
-    3. Tidak ada worker sama sekali -> baru push kernel baru."""
     existing = await _get_session_for_uid(uid)
     snapshot = kaggle_local_runner.worker_snapshot(uid)
     state = snapshot.get("status")
@@ -227,7 +193,6 @@ async def _start_or_reuse(request: Request, uid: str, credentials: dict[str, str
             "It shuts itself down within about a minute. Press Run again after that — no second worker was created.",
         )
 
-    # Tidak ada worker di Kaggle -> aman membuat yang baru.
     await _drop_sessions_for_uid(uid)
     kaggle_local_runner.set_worker_status(uid, status="offline")
 
@@ -270,19 +235,13 @@ async def _prepare_start(authorization: str | None) -> tuple[str, dict[str, str]
 
 
 @router.post("/connect")
-async def connect(request: Request, payload: ConnectPayload | None = None, authorization: str | None = Header(default=None)):
-    """Tombol "Run". Dipanggil HANYA oleh klik user (tidak pernah otomatis saat F5/buka tab).
-    Selalu cek dulu apakah worker sudah ada (di backend dan di Kaggle) sebelum membuat yang baru."""
+async def connect(request: Request, authorization: str | None = Header(default=None)):
     uid, credentials = await _prepare_start(authorization)
     return await _start_or_reuse(request, uid, credentials)
 
 
 @router.post("/restart")
 async def restart(request: Request, authorization: str | None = Header(default=None)):
-    """Tombol "Restart".
-    - Worker hidup & siap  -> muat ulang model di worker yang SAMA (tanpa kernel Kaggle baru, tanpa antre GPU).
-    - Worker sedang boot   -> tidak melakukan apa-apa (jangan menumpuk worker).
-    - Worker tidak ada     -> sama seperti Run (cek Kaggle dulu)."""
     uid, credentials = await _prepare_start(authorization)
     existing = await _get_session_for_uid(uid)
     snapshot = kaggle_local_runner.worker_snapshot(uid)
@@ -301,11 +260,6 @@ async def restart(request: Request, authorization: str | None = Header(default=N
 
 @router.post("/cancel")
 async def cancel_chat(authorization: str | None = Header(default=None)):
-    """Tombol "Berhenti": batalkan jawaban yang sedang berjalan, worker tetap hidup.
-
-    Berbeda dengan /stop yang mematikan sesi worker Kaggle: cancel hanya menghentikan
-    satu jawaban ini. Worker tetap ready untuk chat berikutnya.
-    """
     uid = authenticate_user(authorization)
     sess = await _get_session_for_uid(uid)
     if not sess:
@@ -325,16 +279,6 @@ async def cancel_chat(authorization: str | None = Header(default=None)):
 
 @router.post("/stop")
 async def stop(authorization: str | None = Header(default=None)):
-    """Tombol "Stop": hentikan SESI worker Kaggle milik user.
-    - Worker yang sudah terhubung diberi perintah stop lewat `control`, lalu endpoint ini
-      menunggu sampai worker menutup sesinya sendiri (kernel Kaggle selesai, GPU dilepas).
-    - Apa pun yang terjadi, sesi SELALU dihapus oleh endpoint ini sebelum kembali: kalau
-      worker lambat mati, sesinya tetap dihapus, jadi worker itu mati sendiri begitu
-      check-in berikutnya dijawab 410. Stop tidak pernah menyisakan sesi "stopping".
-    - Worker yang belum sempat terhubung (masih antre di Kaggle) langsung kehilangan
-      sesinya, jadi mati sendiri begitu mulai jalan.
-    Kaggle sendiri tidak punya API untuk mematikan kernel, jadi kernel selalu dimatikan
-    dari dalam worker, bukan dari backend."""
     uid = authenticate_user(authorization)
     sess = await _get_session_for_uid(uid)
     snapshot = kaggle_local_runner.worker_snapshot(uid)
@@ -357,8 +301,6 @@ async def stop(authorization: str | None = Header(default=None)):
         if kaggle_local_runner.worker_snapshot(uid).get("status") == "offline":
             return {"ok": True, "status": "offline", "stopped": True}
         await asyncio.sleep(0.5)
-    # Worker lambat mati: hapus sesi di sini juga. Sesi sudah berakhir, dan worker
-    # yang masih hidup akan mati sendiri saat check-in berikutnya dijawab 410.
     await _drop_sessions_for_uid(uid)
     kaggle_local_runner.set_worker_status(uid, status="offline")
     kaggle_local_runner.invalidate_kernel_status_cache(uid)
@@ -374,9 +316,6 @@ def _dataset_blocker_message(username: str) -> str:
 
 @router.get("/preflight")
 async def preflight(authorization: str | None = Header(default=None)):
-    """Everything that must be true BEFORE a worker can start, so the UI can explain what is
-    missing instead of failing after minutes of booting. A missing kernel is NOT a blocker:
-    the first "Start" creates it."""
     uid = authenticate_user(authorization)
     credentials = get_user_credentials(uid)
     cli_ok = kaggle_local_runner.kaggle_enabled()
@@ -422,8 +361,6 @@ async def preflight(authorization: str | None = Header(default=None)):
     }
 
 
-# Ordered boot pipeline shown in the UI. Each step is derived from real signals
-# (push time, Kaggle kernel state, worker heartbeat, worker-reported phase).
 _BOOT_STEPS: list[tuple[str, str, str]] = [
     ("push", "Sending the worker to Kaggle", "Uploading the notebook through the Kaggle API."),
     ("gpu", "Waiting for a Kaggle GPU", "Kaggle is queuing the notebook and assigning a GPU. This can take a few minutes when it is busy."),
@@ -468,15 +405,12 @@ def _build_boot_steps(state: str, snapshot: dict[str, Any], kaggle_state: str | 
 
 @router.get("/status")
 async def status(deep: bool = Query(default=False), authorization: str | None = Header(default=None)):
-    """Status worker yang jujur. `deep=1` juga menanyakan status asli kernel ke Kaggle
-    (dipakai untuk mendeteksi kernel yang crash / kuota GPU habis saat booting)."""
     uid = authenticate_user(authorization)
     sess = await _get_session_for_uid(uid)
     snapshot = kaggle_local_runner.worker_snapshot(uid)
     state = snapshot.get("status") or "offline"
     error = snapshot.get("error")
 
-    # Worker masih "hidup" tapi sesi backend hilang (mis. backend Render restart): yatim -> anggap mati.
     if not sess and state in ("booting", "ready", "stopping"):
         state, error = "offline", "The backend lost track of this worker. Press Run — the app checks Kaggle first and never starts a duplicate."
 
@@ -516,7 +450,6 @@ async def status(deep: bool = Query(default=False), authorization: str | None = 
 
 
 async def _enqueue_job(uid: str, job_type: str, payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    """Periksa worker siap, lalu antrekan satu job. Dipakai /chat dan /chat-stream."""
     sess = await _get_session_for_uid(uid)
     if not sess:
         raise HTTPException(409, "AI Local is not connected yet. Start it from the Local tab first.")
@@ -533,7 +466,6 @@ async def _enqueue_job(uid: str, job_type: str, payload: dict[str, Any]) -> tupl
         sess["pending_job"] = {"job_id": job_id, "type": job_type, "payload": payload}
         streams = sess.setdefault("job_streams", {})
         streams[job_id] = {"events": []}
-        # Simpan stream maksimal 3 job terakhir supaya memori tidak tumbuh tanpa batas.
         if len(streams) > 3:
             for old_id in list(streams)[: len(streams) - 3]:
                 streams.pop(old_id, None)
@@ -573,7 +505,6 @@ def _normalize_agent_language(value: Any) -> str:
 
 
 async def local_tools_available(uid: str) -> bool:
-    """True kalau sesi lokal user sedang ready — syarat cloud boleh menawarkan tool Kaggle."""
     sess = await _get_session_for_uid(uid)
     if not sess:
         return False
@@ -581,13 +512,6 @@ async def local_tools_available(uid: str) -> bool:
 
 
 async def run_kaggle_tool(uid: str, name: str, args: dict[str, Any], timeout: float = 300.0) -> str | dict[str, Any]:
-    """Jalankan SATU tool di worker Kaggle user dan kembalikan hasil teksnya.
-    Error (worker mati / timeout) dilempar sebagai exception supaya pemanggil
-    bisa memberikannya ke model sebagai hasil tool yang gagal, bukan mematikan turn.
-    Satu pengecualian: inspect_image mengembalikan dict {"content": ..., "image": {...}}
-    supaya gambarnya bisa diteruskan ke model sebagai pesan visual, bukan sebagai
-    teks mentah — sebelumnya cloud hanya menerima repr dict-nya dan gambar tidak
-    pernah sampai ke model."""
     result = await _enqueue_and_wait(uid, "tool", {"name": name, "args": args}, timeout)
     if isinstance(result, dict) and result.get("ok"):
         inner = result.get("result") or {}
@@ -612,8 +536,6 @@ async def local_chat(payload: LocalChatPayload, authorization: str | None = Head
     if not result.get("ok"):
         raise HTTPException(502, result.get("error") or "AI Local failed to process the message.")
     inner = result.get("result") or {}
-    # Memories the worker collected via the remember tool: persist them now
-    # (the worker has no Firestore access). Best-effort — never fail the chat.
     for mem in (inner.get("memories_saved") or []):
         try:
             agent_memory.save_memory(uid, str(mem), source="ai")
@@ -631,9 +553,6 @@ async def local_chat(payload: LocalChatPayload, authorization: str | None = Head
 
 @router.post("/chat-stream")
 async def local_chat_stream(payload: LocalChatPayload, authorization: str | None = Header(default=None)):
-    """Chat AI Local sebagai SSE live: token mengalir selagi model menulis,
-    lalu satu event final berisi jawaban lengkap + lampiran. Sama seperti /chat,
-    hanya saja jawabannya tidak menunggu sampai selesai."""
     uid = authenticate_user(authorization)
     base_context = payload.context if isinstance(payload.context, dict) else {}
     job_payload = {"prompt": payload.prompt, "images": [img.model_dump() for img in payload.images],
@@ -672,8 +591,6 @@ async def local_chat_stream(payload: LocalChatPayload, authorization: str | None
                             out["attachments"] = inner["attachments"]
                         if isinstance(inner.get("search_images"), list) and inner["search_images"]:
                             out["search_images"] = inner["search_images"]
-                        # Memories the worker collected via remember: persist
-                        # them now (best-effort, never fail the chat).
                         for mem in (inner.get("memories_saved") or []):
                             try:
                                 agent_memory.save_memory(uid, str(mem), source="ai")
@@ -703,7 +620,6 @@ async def local_chat_stream(payload: LocalChatPayload, authorization: str | None
 @router.post("/kaggle-stream")
 async def kaggle_stream(payload: WorkerStreamPayload, session_id: str = Query(...),
                         worker_token: str | None = Header(default=None, alias="X-Kaggle-Worker-Token")):
-    """Satu potongan teks live dari worker untuk job yang sedang berjalan."""
     sess = await _get_session(session_id)
     if not sess:
         raise HTTPException(410, "session not found or expired")
@@ -713,7 +629,6 @@ async def kaggle_stream(payload: WorkerStreamPayload, session_id: str = Query(..
         entry = streams.setdefault(payload.job_id, {"events": []})
         events = entry["events"]
         events.append({"segment": payload.segment, "delta": payload.delta})
-        # Batasi memori: buang potongan paling lama kalau sudah sangat panjang.
         if len(events) > 5000:
             del events[: len(events) - 5000]
     return {"ok": True}
@@ -721,7 +636,6 @@ async def kaggle_stream(payload: WorkerStreamPayload, session_id: str = Query(..
 
 @router.get("/activity")
 async def local_activity(since: int = Query(default=0, ge=0), authorization: str | None = Header(default=None)):
-    """Log langkah proses (berpikir / tool) milik chat yang sedang berjalan. Murah, aman di-poll tiap ~1 detik."""
     uid = authenticate_user(authorization)
     snapshot = kaggle_local_runner.worker_snapshot(uid)
     log = kaggle_local_runner.get_activity_log(uid, since)
@@ -731,11 +645,6 @@ async def local_activity(since: int = Query(default=0, ge=0), authorization: str
 
 @router.post("/upload")
 async def local_upload(payload: LocalUploadPayload, authorization: str | None = Header(default=None)):
-    """Tulis file asli ke /kaggle/working/uploads lewat operasi workspace yang sudah ada.
-
-    Satu job pada satu waktu (antrean yang sama dengan chat). Isi file tidak
-    dimasukkan ke prompt; pemanggil hanya menerima path-nya.
-    """
     uid = authenticate_user(authorization)
     try:
         raw = base64.b64decode(payload.content_base64, validate=True)
@@ -760,8 +669,6 @@ async def local_upload(payload: LocalUploadPayload, authorization: str | None = 
         raise HTTPException(502, inner.get("error") or "Failed to write the file on Kaggle.")
     return {"success": True, "data": {"path": path, "size": len(raw), "name": filename, "mime_type": payload.mime_type}}
 
-
-# --------------------------- worker-facing endpoints ---------------------------
 
 @router.get("/kaggle-config")
 async def kaggle_config(session_id: str = Query(...), worker_token: str | None = Header(default=None, alias="X-Kaggle-Worker-Token")):
@@ -796,7 +703,6 @@ async def kaggle_status(payload: WorkerStatusPayload, session_id: str = Query(..
 @router.post("/kaggle-activity")
 async def kaggle_activity(payload: WorkerActivityPayload, session_id: str = Query(...),
                           worker_token: str | None = Header(default=None, alias="X-Kaggle-Worker-Token")):
-    """Lightweight live status from the worker while a chat job is running."""
     sess = await _get_session(session_id)
     if not sess:
         raise HTTPException(410, "session not found or expired")
@@ -828,15 +734,12 @@ async def kaggle_poll(payload: WorkerPollPayload, session_id: str = Query(...),
         _extend_session_unlocked(sess)
         control = sess.get("control")
     if payload.closing:
-        # Worker berhenti (stop dari user / idle 3-6 jam / error): sesi selesai, status offline.
         kaggle_local_runner.set_worker_status(uid, status="offline")
         async with _sessions_lock:
             _sessions.pop(session_id, None)
             _persist_sessions_unlocked()
         return {"ok": True, "job": None, "control": None}
     if payload.heartbeat_only:
-        # Heartbeat berjalan di thread terpisah (juga saat boot/muat model), jadi hanya "stop"
-        # dan "cancel" yang dikirim lewat sini. Cancel sekali pakai: langsung dihapus setelah disampaikan.
         if control == "cancel":
             async with _sessions_lock:
                 sess["control"] = None
@@ -846,7 +749,7 @@ async def kaggle_poll(payload: WorkerPollPayload, session_id: str = Query(...),
     async with _sessions_lock:
         job = sess.get("pending_job")
         if control in ("restart", "cancel"):
-            sess["control"] = None  # sekali pakai
+            sess["control"] = None
             _persist_sessions_unlocked()
     return {"ok": True, "job": job, "control": control}
 

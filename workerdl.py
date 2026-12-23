@@ -1,4 +1,4 @@
-# Kaggle universal + torrent downloader worker
+# workerdl.py
 import os
 import re
 import sys
@@ -21,7 +21,6 @@ BASE_DIR = "/kaggle/working"
 
 
 def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
-    """Jalankan worker downloader reusable dari kernel Kaggle secara headless."""
     if not IS_KAGGLE:
         raise RuntimeError("Worker ini hanya dapat dijalankan dari Kaggle.")
     print(f"[universal] worker version: {WORKER_VERSION}")
@@ -54,7 +53,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
         return False
 
     def _latest_pypi_version(package):
-        """Return the published PyPI version, or None when online lookup fails."""
         import json
         from urllib.request import Request, urlopen
         try:
@@ -82,7 +80,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
                 return None
 
     def _load_prebuilt_env():
-        """Kaggle: pakai paket siap pakai dari Dataset (env.tgz ATAU wheels/ + deb/) tanpa unduh ulang."""
         import glob, tarfile
         dest = "/tmp/env"
         pkgs = os.path.join(dest, "pkgs")
@@ -219,9 +216,7 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
     POST_RETRY_COUNT = 3
     POST_RETRY_DELAY = 2
     WAIT_FAIL_LIMIT = 200
-    # Batas tunggu user memilih format (10 menit), bukan 3 jam
     WAIT_MAX_SECONDS = int(os.environ.get("WORKER_FORMAT_WAIT_TIMEOUT", "600"))
-    # Batas idle setelah tugas selesai sebelum kernel otomatis berhenti untuk hemat kuota CPU
     IDLE_SHUTDOWN_SECONDS = int(os.environ.get("WORKER_IDLE_TIMEOUT", "180"))
     PROBE_TIMEOUT = 90
 
@@ -344,8 +339,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
         return None
 
     def _heartbeat_loop():
-        # Send one heartbeat immediately, then continue every 10 seconds.
-        # This helps the backend recognize a booting worker before dependency setup.
         while not _shutdown_hb.is_set():
             if _stop.is_set():
                 break
@@ -353,7 +346,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
             if _shutdown_hb.wait(10):
                 break
 
-    # ---- FILENAME HELPERS (tanda "-" dipertahankan, TIDAK diubah jadi "_") ----
     def _safe_name(name, fallback="download"):
         base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", unquote(str(name or "")))
         base = re.sub(r"\s+", " ", base).strip().strip(".")
@@ -990,7 +982,7 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
             out.append({"index": len(out) + 1, "name": nm, "size": sz, "format_id": "direct", "url": link})
         return out, (None if out else "Tidak ada file yang bisa diunduh")
 
-    def _upload_one_file(local_path, hf_token, repo_id, repo_type, folder, idx, total_files, report_name=None, extra=None):
+    def _upload_one_file(local_path, hf_token, repo_id, repo_type, folder, idx, report_name=None, extra=None):
         fname = os.path.basename(local_path)
         rname = report_name or fname
         _extra = extra or {}
@@ -1062,7 +1054,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
         t_start, fails = time.time(), 0
         while True:
             if _stop.wait(3): return "stopped"
-            # Cek apakah user memulai sesi baru di halaman downloader saat menunggu pilihan format
             nxt = _poll_worker_next(closing=False, heartbeat_only=False)
             if nxt and nxt.get("has_next") and nxt.get("session_id"):
                 _queued_next["job"] = nxt
@@ -1197,7 +1188,7 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
                 continue
 
             _state["files"][idx - 1]["_status"] = "uploading"
-            ok, res = _upload_one_file(dest, hf_token, repo_id, repo_type, folder, idx, total)
+            ok, res = _upload_one_file(dest, hf_token, repo_id, repo_type, folder, idx)
             shutil.rmtree(out_dir, ignore_errors=True)
             if ok:
                 completed += 1
@@ -1310,7 +1301,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
             _post_update({"preselected": False}, retries=1)
             if _run_round(url, cfg, first_strat, info, formats):
                 _on_stopped()
-            # Setelah round selesai, langsung kembali ke worker pool
             return
         else:
             _publish_formats(formats, info)
@@ -1356,10 +1346,8 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
 
             if _run_round(url, cfg, first_strat, info, formats):
                 _on_stopped()
-            # Setelah download selesai, keluar ke worker pool untuk cek sesi baru atau auto-shutdown
             return
 
-    # ---------------- TORRENT ----------------
     def _find_target_file(work_dir, target_name):
         if not target_name: return None
         tl = target_name.lower()
@@ -1494,7 +1482,7 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
                 _set_state(phase="uploading", current_file=file_name, current_index=idx, completed_files=completed,
                            failed_files=failed, percent=0, current_human="0 B", total_human=_format_size(it["size"]),
                            speed_human="0 B/s", eta_seconds=None, message="", error="")
-                ok, _res = _upload_one_file(it["path"], hf_token, repo_id, repo_type, folder, idx, total,
+                ok, _res = _upload_one_file(it["path"], hf_token, repo_id, repo_type, folder, idx,
                                             report_name=file_name,
                                             extra={"current_file_index": idx, "total_files": total,
                                                    "completed_files": completed, "failed_files": failed})
@@ -1507,7 +1495,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
                 _post_update({"current_file_index": idx, **counts()})
                 shutil.rmtree(it["work_dir"], ignore_errors=True)
 
-            # Cek apakah user menambahkan file torrent tambahan saat batch ini berjalan
             next_cfg = _fetch_config(SESSION_ID, BACKEND_URL)
             if next_cfg and next_cfg.get("ok") and (next_cfg.get("files") or []):
                 cfg = next_cfg
@@ -1600,7 +1587,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
                 if _stop.is_set():
                     break
 
-                # Jika sesi berpindah saat menunggu pilihan format, langsung ambil job baru
                 if _queued_next["job"]:
                     nxt = _queued_next["job"]
                     current_sid = nxt["session_id"]
@@ -1609,7 +1595,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
                     print(f"[pool] Beralih ke sesi antrean: {current_sid}", flush=True)
                     continue
 
-                # Masuk masa tunggu singkat (3 menit) untuk menangkap download berikutnya tanpa boot ulang
                 idle_start = time.time()
                 got_next = False
                 while time.time() - idle_start < IDLE_SHUTDOWN_SECONDS:
@@ -1627,7 +1612,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
                 if got_next and not _stop.is_set():
                     continue
 
-                # Handshake penutupan atomik sebelum mematikan kernel
                 res = _poll_worker_next(closing=True, heartbeat_only=False)
                 if res and res.get("has_next") and res.get("session_id") and not _stop.is_set():
                     current_sid = res["session_id"]

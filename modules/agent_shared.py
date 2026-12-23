@@ -1,47 +1,14 @@
-"""Single source of truth shared by AI Cloud and AI Local.
-
-Cloud lives here in the backend (``modules/agent.py`` / ``modules/agent_prompt.py``).
-Local lives in ``workerlocal.py``, pushed as ONE self-contained file to a Kaggle
-kernel — it cannot import this module at runtime. So the worker-side copies of
-the shared blocks are GENERATED from here by ``scripts/sync_worker_shared.py``
-and live in ``workerlocal.py`` between ``SHARED-BEGIN`` / ``SHARED-END`` markers.
-Never hand-edit those blocks in the worker; edit here and re-run the script.
-Re-running the script must produce no diff — that is the drift check.
-
-What is shared (one definition, two languages):
-- the agent rules (greet first, topic, typos, know-the-user, rich UI, anti-loop,
-  file delivery, how to talk),
-- the per-chat context note (same fields, same fallbacks; language + side
-  only change the labels and the region lines),
-- the 9 tool schemas (same names/parameters; English + Indonesian descriptions),
-- the tool-loop policy (identical-call signature, repeat warning, same-error
-  stuck detection, tool-result cap, forced final round, fallback summary).
-
-What stays side-specific (and lives on its own side, not here):
-- Cloud: the long general-purpose preamble in ``agent_prompt.py``.
-- Worker: the workspace instructions (WORKSPACE UTAMA, doc packages, MEMBUAT FILE)
-  in ``build_system_prompt``.
-- The loop scaffolding itself (async OpenRouter streaming vs sync llama-server)
-  — only the policy primitives are shared, not the I/O code.
-"""
-
+# modules/agent_shared.py
 import json
 import re
 import time
 
-# ---------------------------------------------------------------------------
-# Limits (one value for both sides)
-# ---------------------------------------------------------------------------
 
-TOOL_RESULT_LIMIT = 12000       # max chars of one tool result fed back to a model
-TOOL_CALL_SIG_LIMIT = 2000      # args JSON chars kept in an identical-call signature
-TOOL_REPEAT_PREVIEW_CHARS = 400  # chars of a cached result shown on a repeat warning
-TOOL_ERROR_SIG_CHARS = 200      # chars of an error first line kept in an error signature
+TOOL_RESULT_LIMIT = 12000
+TOOL_CALL_SIG_LIMIT = 2000
+TOOL_REPEAT_PREVIEW_CHARS = 400
+TOOL_ERROR_SIG_CHARS = 200
 
-
-# ---------------------------------------------------------------------------
-# Shared agent rules — one text per language. Cloud uses "en", worker uses "id".
-# ---------------------------------------------------------------------------
 
 RULES = {
     "natural": {
@@ -316,30 +283,14 @@ RULES = {
     },
 }
 
-# Order the rules appear in each side's system prompt (same rules, same order).
 RULE_ORDER = ["natural", "act", "diagnose", "continue", "verify"]
 
 
 def rules_text(lang, order=RULE_ORDER, sep="\n\n"):
-    """The shared rules as one prompt block, in the given language. Cloud joins
-    them with a blank line, the worker with a single newline — same texts,
-    different separators, matching how each side's prompt was already built."""
     return sep.join(RULES[name][lang] for name in order)
 
 
-# ---------------------------------------------------------------------------
-# Per-chat context note — one builder, same fields and fallbacks on both sides.
-# Only the labels (lang) and the region lines (side) differ.
-# ---------------------------------------------------------------------------
-
-def build_context_note(context, lang="en", side="cloud"):
-    """[CURRENT CONTEXT] (cloud, en) / [KONTEKS SAAT INI] (worker, id): the real
-    time/date right now, where the agent itself runs, which model runs the
-    agent, saved instructions, and saved memories. Personal data about the user
-    (name, home, contact details) is deliberately NOT included: the agent learns
-    it only from what the user writes in chat or from saved memories. Cloud
-    returns None when the context carries nothing at all; the worker always
-    returns the note (it also carries its own clock)."""
+def build_context_note(context, side="cloud"):
     ctx = context if isinstance(context, dict) else {}
     tz = str(ctx.get("timezone") or "").strip()
     local_time = str(ctx.get("local_time") or "").strip()
@@ -405,10 +356,6 @@ def build_context_note(context, lang="en", side="cloud"):
                  "guess it from the timezone.")
     return "\n".join(parts)
 
-
-# ---------------------------------------------------------------------------
-# Tool schemas — one canonical list, English + Indonesian descriptions.
-# ---------------------------------------------------------------------------
 
 def _param(type_, en=None, id_=None):
     desc = {}
@@ -601,7 +548,6 @@ TOOL_DEFS = [
 
 
 def tools_for(lang):
-    """The 13 tool schemas in OpenAI function-call shape, in the given language."""
     out = []
     for tool in TOOL_DEFS:
         properties = {}
@@ -619,29 +565,17 @@ def tools_for(lang):
     return out
 
 
-# ---------------------------------------------------------------------------
-# Tool-loop policy — the same human-like stopping on both sides. No fixed step
-# count: the loop runs until the model answers, and only forces a final
-# text-only round when it recognizes a stuck pattern.
-# ---------------------------------------------------------------------------
-
 def tool_call_signature(name, args):
-    """Identical-call signature: name + args JSON, truncated so a giant argument
-    cannot blow up the loop's memory."""
     return f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)[:TOOL_CALL_SIG_LIMIT]}"
 
 
 def is_error_result(text):
-    """True when a tool result means failure: an "Error..." string, or a shell
-    run that exited non-zero. Judged from the result content, not from whether
-    the transport raised — a tool that returns an error string failed."""
     if not isinstance(text, str):
         text = str(text)
     return text.startswith("Error") or re.match(r"EXIT CODE: (?!0\b)", text) is not None
 
 
 def error_signature(name, text):
-    """Same-failure signature: tool name + first line of the error, truncated."""
     if not isinstance(text, str):
         text = str(text)
     first = text.splitlines()[0][:TOOL_ERROR_SIG_CHARS] if text.splitlines() else ""
@@ -649,8 +583,6 @@ def error_signature(name, text):
 
 
 def invalid_args_message(name, parse_error, lang):
-    """A tool call arrived with arguments that are not valid JSON: do not run
-    it — tell the model to resend valid JSON."""
     if lang == "id":
         return (
             f"Error: argumen tool '{name}' bukan JSON valid ({parse_error}). "
@@ -663,8 +595,6 @@ def invalid_args_message(name, parse_error, lang):
 
 
 def repeat_stop_message(name, lang):
-    """Second repeat of an identical call after one warning: the loop is stuck
-    on the same call — stop and answer from what is already known."""
     if lang == "id":
         return (
             f"Panggilan '{name}' ini sudah kamu coba sebelumnya dan hasilnya tidak berubah. "
@@ -677,8 +607,6 @@ def repeat_stop_message(name, lang):
 
 
 def _short_preview(text, limit, lang):
-    """Truncate a preview the way the worker's _short does: strip, then cap with
-    a "+N characters" suffix when it overflows."""
     text = str(text if text is not None else "").strip()
     if len(text) <= limit:
         return text
@@ -687,8 +615,6 @@ def _short_preview(text, limit, lang):
 
 
 def repeat_warning(cached_result, lang):
-    """First repeat of an identical call: do not re-run it — hand the model the
-    cached result (short preview) plus a warning not to call it again."""
     preview = _short_preview(cached_result, TOOL_REPEAT_PREVIEW_CHARS, lang)
     if lang == "id":
         return (
@@ -703,9 +629,6 @@ def repeat_warning(cached_result, lang):
 
 
 def stuck_final_message(stuck_reason, lang):
-    """System message for the forced final text-only round after the loop
-    recognizes it is stuck (same call repeated after a warning, or the same
-    failure twice)."""
     if lang == "id":
         return (
             "[SISTEM] Kamu terlihat berputar di tempat yang sama"
@@ -724,14 +647,12 @@ def stuck_final_message(stuck_reason, lang):
 
 
 def empty_retry_message(lang):
-    """One retry when a round returns no tool calls and no visible text."""
     if lang == "id":
         return "[SISTEM] Jawabanmu kosong. Tulis jawaban akhir sekarang."
     return "[SYSTEM] Your response was empty. Write the final answer now."
 
 
 def clip_tool_result(text, lang):
-    """Cap one tool result before it enters model context."""
     if not isinstance(text, str):
         text = str(text)
     if len(text) > TOOL_RESULT_LIMIT:
@@ -746,10 +667,6 @@ def clip_tool_result(text, lang):
 
 
 def tool_detail(name, args):
-    """Short human-readable detail for one tool call, shown in the Process
-    block next to the step title (and as the terminal line for run_bash).
-    Only the argument that identifies the call — never file contents.
-    Kept to 200 chars: the frontend keeps at most 200 chars of detail."""
     if not isinstance(args, dict):
         args = {}
     if name == "run_bash":
@@ -783,10 +700,6 @@ def tool_detail(name, args):
 
 
 def search_image_urls(text, limit=6):
-    """Pull thumbnail URLs out of a web_image_search result. The worker emits
-    one line per image as ``- title | gambar: <thumbnail url> | sumber: <page
-    url>``; the ``gambar:`` marker is the stable handle, whatever the page
-    language is. Deduped, in order, capped — the strip shows at most 6."""
     if not isinstance(text, str):
         return []
     seen: set[str] = set()
@@ -802,9 +715,6 @@ def search_image_urls(text, limit=6):
 
 
 def fallback_summary(ran_tools, lang):
-    """Last resort when the model produces no final text: summarize what the
-    tools did. ``ran_tools`` is a list of (name, detail, ok, preview) tuples —
-    the same shape the worker's run_agent_turn records."""
     if not ran_tools:
         if lang == "id":
             return "Maaf, model tidak menghasilkan jawaban. Coba kirim ulang permintaannya dengan lebih spesifik."
@@ -825,8 +735,6 @@ def fallback_summary(ran_tools, lang):
 
 
 def add_usage(acc, usage):
-    """Accumulate prompt/completion/total tokens across model rounds into ``acc``
-    (a dict with prompt_tokens/completion_tokens/total_tokens ints)."""
     if not isinstance(usage, dict):
         return acc
     for key in ("prompt_tokens", "completion_tokens", "total_tokens"):

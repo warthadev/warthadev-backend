@@ -1,12 +1,10 @@
 # modules/telegram.py
 import os
-import re
 import time
-import asyncio
 import hashlib
 from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple, Any
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse, Response
 from telethon import TelegramClient
 from telethon.sessions import StringSession
@@ -21,7 +19,7 @@ from telethon.tl.types import (
 from telethon.errors import PhoneCodeInvalidError, SessionPasswordNeededError, PhoneNumberInvalidError
 
 from .telegram_client import get_telegram_client, disconnect_client
-from .firestore_storage import init_firestore, get_files, save_file, get_max_message_id, delete_chat, delete_file
+from .firestore_storage import get_files, save_file, get_max_message_id, delete_chat, delete_file
 
 router = APIRouter(prefix="/telegram", tags=["telegram"])
 

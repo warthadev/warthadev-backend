@@ -1,12 +1,4 @@
-"""Cloud system prompt: the general-purpose preamble (cloud-specific) plus the
-shared agent rules from ``modules.agent_shared`` — the same rules the Local
-worker uses, so a rule change in one place reaches both agents.
-
-The preamble below is the cloud's own general instruction (honesty, clarification,
-completeness, ...). The shared rules (how to talk, know the user, greet first,
-topic, typos, rich UI, anti-loop, file delivery) live in ``agent_shared.RULES``.
-"""
-
+# modules/agent_prompt.py
 from .agent_shared import RULE_ORDER, rules_text
 
 _CLOUD_PREAMBLE = """You are a general-purpose AI assistant. Help users achieve their goals across many areas. When a request is clear and can be completed with the available means, do it directly. Do not merely give instructions when you can complete the task. Never claim to have done something you have not done.

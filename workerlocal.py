@@ -1,7 +1,4 @@
-# Kaggle worker for "AI Local": boots llama-server (GPU) from the user's
-# private Media AI Local dataset, then runs the same agent tool loop as
-# codekaggle.py -- but headless, driven by jobs polled from the backend
-# instead of an interactive input() prompt.
+# workerlocal.py
 import os
 import re
 import sys
@@ -44,9 +41,6 @@ PROJECT_IGNORE_DIRS = {
 SYS_SHALLOW_DIRS = {"proc", "sys", "dev", "usr", "lib", "lib64", "var", "etc", "boot", "run", "opt", "srv"}
 
 
-# ---------------------------------------------------------------------------
-# File delivery ke chat: kecil = base64 inline, besar = upload HF (browser unduh langsung)
-# ---------------------------------------------------------------------------
 import uuid
 import zipfile
 from pathlib import Path as _Path
@@ -156,11 +150,6 @@ def extract_and_deliver(text, session_id=""):
 
 
 # SHARED-BEGIN
-# Generated from modules/agent_shared.py by scripts/sync_worker_shared.py.
-# DO NOT EDIT BY HAND — edit agent_shared.py and re-run the script.
-# The worker is pushed to Kaggle as one file and cannot import backend modules,
-# so the shared definitions live here as generated literals.
-
 TOOL_RESULT_LIMIT = 12000
 TOOL_CALL_SIG_LIMIT = 2000
 TOOL_REPEAT_PREVIEW_CHARS = 400
@@ -170,15 +159,11 @@ SHARED_RULES_ID = {'natural': "BERSIKAP NATURAL: bersikaplah seperti rekan kerja
 SHARED_RULE_ORDER_ID = ['natural', 'act', 'diagnose', 'continue', 'verify']
 
 def _shared_rules_text():
-    """The shared rules as one prompt block, worker order, single-newline
-    separator — exactly how the worker prompt was already built."""
     return "\n".join(SHARED_RULES_ID[name] for name in SHARED_RULE_ORDER_ID)
 
 TOOLS = [{'type': 'function', 'function': {'name': 'list_dir', 'description': 'Melihat daftar folder, file, dan ukuran/baris di direktori proyek (default workspace: /kaggle/working).', 'parameters': {'type': 'object', 'properties': {'path': {'type': 'string', 'description': 'Path direktori target, misal /kaggle/working atau /'}}, 'required': ['path']}}}, {'type': 'function', 'function': {'name': 'read_file', 'description': 'Membaca isi file dengan nomor baris (hingga 7.500 baris sekaligus).', 'parameters': {'type': 'object', 'properties': {'path': {'type': 'string'}, 'start_line': {'type': 'integer'}, 'end_line': {'type': 'integer'}}, 'required': ['path']}}}, {'type': 'function', 'function': {'name': 'patch_file', 'description': 'Mengganti baris tertentu pada file besar tanpa menulis ulang seluruh file (otomatis backup .bak).', 'parameters': {'type': 'object', 'properties': {'path': {'type': 'string'}, 'start_line': {'type': 'integer'}, 'end_line': {'type': 'integer'}, 'new_code': {'type': 'string'}}, 'required': ['path', 'start_line', 'end_line', 'new_code']}}}, {'type': 'function', 'function': {'name': 'write_file', 'description': 'Membuat file baru atau menimpa isi file kecil/menengah dengan konten lengkap.', 'parameters': {'type': 'object', 'properties': {'path': {'type': 'string'}, 'content': {'type': 'string'}}, 'required': ['path', 'content']}}}, {'type': 'function', 'function': {'name': 'delete_path', 'description': 'Menghapus file atau seluruh folder di disk worker Kaggle. Hanya berlaku di dalam workspace (/kaggle/working); workspace itu sendiri tidak bisa dihapus. Selalu panggil list_dir dulu ke targetnya.', 'parameters': {'type': 'object', 'properties': {'path': {'type': 'string', 'description': 'File atau folder yang dihapus, misal /kaggle/working/out/lama.txt'}}, 'required': ['path']}}}, {'type': 'function', 'function': {'name': 'move_path', 'description': 'Memindah atau me-rename file atau folder di disk worker Kaggle. Sumber dan tujuan harus di dalam workspace (/kaggle/working).', 'parameters': {'type': 'object', 'properties': {'path': {'type': 'string', 'description': 'File atau folder yang dipindah, misal /kaggle/working/out/a.txt'}, 'destination': {'type': 'string', 'description': 'Lokasi baru, misal /kaggle/working/arsip/a.txt'}}, 'required': ['path', 'destination']}}}, {'type': 'function', 'function': {'name': 'run_bash', 'description': 'Menjalankan perintah shell non-interaktif di kernel Kaggle ini.', 'parameters': {'type': 'object', 'properties': {'command': {'type': 'string'}, 'cwd': {'type': 'string'}}, 'required': ['command']}}}, {'type': 'function', 'function': {'name': 'web_search', 'description': 'Mencari informasi terkini di internet.', 'parameters': {'type': 'object', 'properties': {'query': {'type': 'string'}}, 'required': ['query']}}}, {'type': 'function', 'function': {'name': 'web_image_search', 'description': 'Mencari gambar di internet. Mengembalikan URL thumbnail beserta halaman sumbernya. Thumbnail otomatis ditampilkan ke user sebagai strip — jelaskan hasilnya di jawaban, jangan tempel URL mentahnya. Hanya bilang gambar ditemukan kalau tool ini benar-benar mengembalikan thumbnail; kalau tidak ada hasil, bilang tidak ada gambar yang ditemukan, jangan mengaku sudah menemukannya.', 'parameters': {'type': 'object', 'properties': {'query': {'type': 'string'}}, 'required': ['query']}}}, {'type': 'function', 'function': {'name': 'web_fetch', 'description': 'Mengambil isi lengkap halaman web dari URL spesifik.', 'parameters': {'type': 'object', 'properties': {'url': {'type': 'string'}}, 'required': ['url']}}}, {'type': 'function', 'function': {'name': 'inspect_image', 'description': 'Memuat file gambar dari disk agar dapat dianalisis secara visual.', 'parameters': {'type': 'object', 'properties': {'path': {'type': 'string'}, 'question': {'type': 'string'}}, 'required': ['path']}}}, {'type': 'function', 'function': {'name': 'read_document', 'description': 'Membaca file di disk Kaggle tanpa menempel seluruh isi ke konteks: PDF (teks, atau OCR jika scan), DOCX, PPTX, XLSX/CSV (pandas bawaan), gambar (OCR), audio/video (ffmpeg + faster-whisper), dan arsip zip/tar/gz. Pakai ini untuk file di /kaggle/working/uploads. Jangan pakai read_file untuk PDF/biner.', 'parameters': {'type': 'object', 'properties': {'path': {'type': 'string', 'description': 'Path absolut file, misal /kaggle/working/uploads/nama.pdf'}, 'max_chars': {'type': 'integer', 'description': 'Batas karakter hasil, default 12000'}}, 'required': ['path']}}}, {'type': 'function', 'function': {'name': 'remember', 'description': 'Mengingat fakta awet tentang user untuk chat berikutnya: preferensi, detail proyek, nama, atau hal yang user minta diingat. Simpan HANYA fakta yang tetap benar antar chat — jangan pernah password, rahasia, API key, atau kode pribadi, jangan seluruh percakapan, dan jangan hal yang user sebut sekilas saja. Satu kalimat pendek per panggilan. User bisa melihat dan menghapus semua yang kamu simpan.', 'parameters': {'type': 'object', 'properties': {'text': {'type': 'string', 'description': 'Satu fakta pendek yang diingat.'}}, 'required': ['text']}}}]
 
 def _short_preview(text, limit, lang):
-    """Truncate a preview the way the worker's _short does: strip, then cap with
-    a "+N characters" suffix when it overflows."""
     text = str(text if text is not None else "").strip()
     if len(text) <= limit:
         return text
@@ -186,28 +171,20 @@ def _short_preview(text, limit, lang):
     return text[:limit] + suffix
 
 def tool_call_signature(name, args):
-    """Identical-call signature: name + args JSON, truncated so a giant argument
-    cannot blow up the loop's memory."""
     return f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)[:TOOL_CALL_SIG_LIMIT]}"
 
 def is_error_result(text):
-    """True when a tool result means failure: an "Error..." string, or a shell
-    run that exited non-zero. Judged from the result content, not from whether
-    the transport raised — a tool that returns an error string failed."""
     if not isinstance(text, str):
         text = str(text)
     return text.startswith("Error") or re.match(r"EXIT CODE: (?!0\b)", text) is not None
 
 def error_signature(name, text):
-    """Same-failure signature: tool name + first line of the error, truncated."""
     if not isinstance(text, str):
         text = str(text)
     first = text.splitlines()[0][:TOOL_ERROR_SIG_CHARS] if text.splitlines() else ""
     return f"{name}:{first}"
 
 def invalid_args_message(name, parse_error, lang):
-    """A tool call arrived with arguments that are not valid JSON: do not run
-    it — tell the model to resend valid JSON."""
     if lang == "id":
         return (
             f"Error: argumen tool '{name}' bukan JSON valid ({parse_error}). "
@@ -219,8 +196,6 @@ def invalid_args_message(name, parse_error, lang):
     )
 
 def repeat_stop_message(name, lang):
-    """Second repeat of an identical call after one warning: the loop is stuck
-    on the same call — stop and answer from what is already known."""
     if lang == "id":
         return (
             f"Panggilan '{name}' ini sudah kamu coba sebelumnya dan hasilnya tidak berubah. "
@@ -232,8 +207,6 @@ def repeat_stop_message(name, lang):
     )
 
 def repeat_warning(cached_result, lang):
-    """First repeat of an identical call: do not re-run it — hand the model the
-    cached result (short preview) plus a warning not to call it again."""
     preview = _short_preview(cached_result, TOOL_REPEAT_PREVIEW_CHARS, lang)
     if lang == "id":
         return (
@@ -247,9 +220,6 @@ def repeat_warning(cached_result, lang):
     )
 
 def stuck_final_message(stuck_reason, lang):
-    """System message for the forced final text-only round after the loop
-    recognizes it is stuck (same call repeated after a warning, or the same
-    failure twice)."""
     if lang == "id":
         return (
             "[SISTEM] Kamu terlihat berputar di tempat yang sama"
@@ -267,13 +237,11 @@ def stuck_final_message(stuck_reason, lang):
     )
 
 def empty_retry_message(lang):
-    """One retry when a round returns no tool calls and no visible text."""
     if lang == "id":
         return "[SISTEM] Jawabanmu kosong. Tulis jawaban akhir sekarang."
     return "[SYSTEM] Your response was empty. Write the final answer now."
 
 def clip_tool_result(text, lang):
-    """Cap one tool result before it enters model context."""
     if not isinstance(text, str):
         text = str(text)
     if len(text) > TOOL_RESULT_LIMIT:
@@ -287,10 +255,6 @@ def clip_tool_result(text, lang):
     return text
 
 def tool_detail(name, args):
-    """Short human-readable detail for one tool call, shown in the Process
-    block next to the step title (and as the terminal line for run_bash).
-    Only the argument that identifies the call — never file contents.
-    Kept to 200 chars: the frontend keeps at most 200 chars of detail."""
     if not isinstance(args, dict):
         args = {}
     if name == "run_bash":
@@ -323,10 +287,6 @@ def tool_detail(name, args):
     return ""
 
 def search_image_urls(text, limit=6):
-    """Pull thumbnail URLs out of a web_image_search result. The worker emits
-    one line per image as ``- title | gambar: <thumbnail url> | sumber: <page
-    url>``; the ``gambar:`` marker is the stable handle, whatever the page
-    language is. Deduped, in order, capped — the strip shows at most 6."""
     if not isinstance(text, str):
         return []
     seen: set[str] = set()
@@ -341,9 +301,6 @@ def search_image_urls(text, limit=6):
     return out
 
 def fallback_summary(ran_tools, lang):
-    """Last resort when the model produces no final text: summarize what the
-    tools did. ``ran_tools`` is a list of (name, detail, ok, preview) tuples —
-    the same shape the worker's run_agent_turn records."""
     if not ran_tools:
         if lang == "id":
             return "Maaf, model tidak menghasilkan jawaban. Coba kirim ulang permintaannya dengan lebih spesifik."
@@ -362,14 +319,7 @@ def fallback_summary(ran_tools, lang):
     lines.append("Send another message (for example “continue”) or ask for a simpler file format.")
     return "\n".join(lines)
 
-def build_context_note(context, lang="en", side="cloud"):
-    """[CURRENT CONTEXT] (cloud, en) / [KONTEKS SAAT INI] (worker, id): the real
-    time/date right now, where the agent itself runs, which model runs the
-    agent, saved instructions, and saved memories. Personal data about the user
-    (name, home, contact details) is deliberately NOT included: the agent learns
-    it only from what the user writes in chat or from saved memories. Cloud
-    returns None when the context carries nothing at all; the worker always
-    returns the note (it also carries its own clock)."""
+def build_context_note(context, side="cloud"):
     ctx = context if isinstance(context, dict) else {}
     tz = str(ctx.get("timezone") or "").strip()
     local_time = str(ctx.get("local_time") or "").strip()
@@ -479,7 +429,7 @@ def _search_ddg(query, max_results=6):
 def perform_web_search(query, max_results=6):
     try:
         items = _search_ddg(query, max_results=max_results)
-    except Exception as e:
+    except Exception:
         items = []
     if not items:
         return "[PENCARIAN WEB TIDAK MENGHASILKAN DATA VALID]"
@@ -487,10 +437,6 @@ def perform_web_search(query, max_results=6):
 
 
 def _search_ddg_images(query, max_results=6):
-    """DuckDuckGo image search: ambil token vqd dari halaman hasil, lalu
-    panggil endpoint i.js (JSON). Mengembalikan list dict {title, thumbnail,
-    image, url}. Thumbnail-nya dari CDN Bing (tse*.mm.bing.net) — stabil
-    untuk di-embed langsung di chat."""
     encoded_q = urllib.parse.urlencode({"q": query, "iax": "images", "ia": "images"})
     req = urllib.request.Request(f"https://duckduckgo.com/?{encoded_q}", headers=BROWSER_HEADERS)
     with urllib.request.urlopen(req, timeout=15) as r:
@@ -518,9 +464,6 @@ def _search_ddg_images(query, max_results=6):
 
 
 def _search_openverse_images(query, max_results=6):
-    """Fallback kalau DuckDuckGo menantang (challenge 202): API resmi
-    Openverse (tanpa key, batas anonim 20/menit) — gambar berlisensi terbuka,
-    thumbnail disajikan langsung oleh api.openverse.org."""
     url = "https://api.openverse.org/v1/images/?" + urllib.parse.urlencode(
         {"q": query, "page_size": max_results})
     req = urllib.request.Request(url, headers={
@@ -530,12 +473,6 @@ def _search_openverse_images(query, max_results=6):
         data = json.loads(r.read().decode("utf-8", errors="ignore"))
     out = []
     for item in (data.get("results") or [])[:max_results]:
-        # JANGAN pakai `thumbnail` Openverse: itu URL proxy
-        # api.openverse.org/.../thumb/ yang merender ulang lewat i0.wp.com —
-        # terbukti 2026-11-26: 6/6 balikin HTTP 424 "Failed to render
-        # thumbnail", jadi strip gambar di chat kosong total (frontend
-        # menyembunyikan tiap <img> yang gagal load). URL gambar langsung
-        # (`url`, mis. upload.wikimedia.org) dicek langsung: HTTP 200.
         direct = (item.get("url") or "").strip()
         thumb = direct or (item.get("thumbnail") or "").strip()
         if not thumb:
@@ -550,14 +487,12 @@ def _search_openverse_images(query, max_results=6):
 def perform_web_image_search(query, max_results=6):
     try:
         items = _search_ddg_images(query, max_results=max_results)
-    except Exception as e:
+    except Exception:
         items = []
     if not items:
-        # DuckDuckGo sering menantang IP datacenter (challenge 202, 0 hasil)
-        # — jangan pulang dengan tangan kosong, coba Openverse.
         try:
             items = _search_openverse_images(query, max_results=max_results)
-        except Exception as e:
+        except Exception:
             items = []
     if not items:
         return "[PENCARIAN GAMBAR TIDAK MENGHASILKAN DATA VALID]"
@@ -568,10 +503,6 @@ def perform_web_image_search(query, max_results=6):
     return "\n".join(lines)
 
 
-# Paket dari dataset media-offline-pkgs. Dipasang ke folder terpisah dengan
-# --no-deps supaya numpy/pillow bawaan Kaggle tidak tertimpa. Yang tidak ada
-# di dataset (pandas, openpyxl, tesseract) memakai yang sudah terpasang di image,
-# atau apt hanya jika biner itu memang belum ada.
 _DOC_TARGET = "/tmp/docpkgs"
 _DOC_WHEEL_GLOBS = (
     "pymupdf-*.whl", "pymupdf4llm-*.whl", "pymupdf_layout-*.whl",
@@ -581,7 +512,6 @@ _DOC_WHEEL_GLOBS = (
 )
 _WHISPER_MODEL = None
 _DOC_TEXT_LIMIT = 12000
-# Format yang butuh paket berat (pymupdf/docx/pptx/pandas/tesseract/ffmpeg/faster-whisper).
 _MEDIA_EXTS = {".pdf", ".docx", ".pptx", ".xlsx", ".xlsm", ".xls", ".csv", ".tsv", ".parquet",
                ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff",
                ".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".mp4", ".mkv", ".webm", ".mov", ".avi"}
@@ -602,8 +532,6 @@ def _wheel_matches_python(filename):
 
 
 def _resolve_in_workspace(raw, base_dir):
-    """Resolve a path and require it to live inside the workspace. Relative
-    paths are taken from the workspace. Raises ValueError otherwise."""
     p = _Path(str(raw or "").strip()).expanduser()
     if not p.is_absolute():
         p = _Path(base_dir) / p
@@ -615,16 +543,13 @@ def _resolve_in_workspace(raw, base_dir):
 
 
 def _is_dangerous_rm(command, base_dir):
-    """True when an `rm -r`/`rm -rf` targets /, ~, $HOME, or the workspace root
-    itself. Narrow on purpose: plain `rm file` and `rm -rf out/` stay allowed —
-    deletions of workspace content go through the delete_path tool instead."""
     if not re.search(r"(?:^|[|;&])\s*(?:sudo\s+)?rm\s", command):
         return False
     root = os.path.abspath(base_dir)
     for m in re.finditer(r"(?:^|[|;&])\s*(?:sudo\s+)?rm\s+([^|;&]+)", command):
         chunk = m.group(1)
         if not re.search(r"-[a-zA-Z]*r", chunk):
-            continue  # rm without -r cannot wipe a directory tree
+            continue
         for single, double, bare in re.findall(r"(?:'([^']*)'|\"([^\"]*)\"|(\S+))", chunk):
             arg = single or double or bare
             if not arg or arg.startswith("-"):
@@ -651,9 +576,6 @@ def _prepare_work_dirs():
 
 
 def _ensure_media_packages():
-    """Pasang paket media berat (wheel offline + ffmpeg/tesseract) sekali saja,
-    saat pertama kali benar-benar dibutuhkan (baca dokumen/media) — bukan di boot.
-    Sekali coba saja; gagal pun jangan ulangi di tiap baca."""
     global _MEDIA_PACKAGES_READY
     if _MEDIA_PACKAGES_READY:
         return
@@ -665,7 +587,6 @@ def _ensure_media_packages():
 
 
 def _prepare_media_packages():
-    """Pasang wheel offline seperti worker downloader, lalu lengkapi biner yang belum ada."""
     os.makedirs(BASE_DIR, exist_ok=True)
     os.makedirs(os.path.join(BASE_DIR, "uploads"), exist_ok=True)
     wheels = next(iter(glob.glob("/kaggle/input/**/wheels", recursive=True)), None)
@@ -855,7 +776,6 @@ def _transcribe_audio(path):
     except Exception as exc:
         return f"Error: faster-whisper tidak siap ({exc}). Paket ada di dataset, tapi import gagal."
     if _WHISPER_MODEL is None:
-        # CPU supaya tidak berebut VRAM dengan llama-server.
         _WHISPER_MODEL = WhisperModel("small", device="cpu", compute_type="int8")
     segments, _info = _WHISPER_MODEL.transcribe(path, vad_filter=True)
     text = " ".join(segment.text.strip() for segment in segments).strip()
@@ -958,7 +878,6 @@ def read_document(path, max_chars=_DOC_TEXT_LIMIT):
 
 
 def _journal_snapshot(path):
-    """Keep the first pre-turn copy of a managed workspace path for rollback."""
     journal = _ACTIVE_TURN_JOURNAL
     if journal is None:
         return
@@ -1012,9 +931,6 @@ def _discard_turn_changes():
 
 
 def exec_tool(name, args, base_dir=BASE_DIR, cancelled=None, on_progress=None):
-    # on_progress(elapsed_seconds, live_tail): dipanggil paling sering tiap
-    # ~2 detik selama run_bash berjalan, supaya user di chat melihat output
-    # perintah mengalir live di Kaggle — bukan diam sampai perintah selesai.
     try:
         if name == "list_dir":
             target = args.get("path", base_dir)
@@ -1123,18 +1039,12 @@ def exec_tool(name, args, base_dir=BASE_DIR, cancelled=None, on_progress=None):
             bash_env = os.environ.copy()
             bash_env["CI"] = "true"
             bash_env["DEBIAN_FRONTEND"] = "noninteractive"
-            # Start a separate process group so cancellation behaves like Ctrl+C
-            # for the command and all child processes, not only the shell wrapper.
             proc = subprocess.Popen(
                 args["command"], shell=True, cwd=cwd, env=bash_env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, bufsize=1, start_new_session=True,
             )
             _ACTIVE_COMMAND_GROUPS.add(proc.pid)
-            # Live output: dua thread pembaca (stdout + stderr) mengalirkan
-            # baris ke antrean, loop utama mengurasnya dan melaporkan ekor
-            # output + detik berjalan lewat on_progress — jadi perintah panjang
-            # (download/load model) terlihat hidup di chat, bukan diam.
             _live_q: "queue.Queue" = queue.Queue()
             def _reader(stream, tag):
                 try:
@@ -1239,9 +1149,6 @@ def exec_tool(name, args, base_dir=BASE_DIR, cancelled=None, on_progress=None):
             return read_document(args.get("path") or "", args.get("max_chars") or _DOC_TEXT_LIMIT)
 
         if name == "remember":
-            # Tidak menulis ke Firestore dari worker (kredensial tidak ada di
-            # Kaggle): kembalikan marker, run_agent_turn mengumpulkannya dan
-            # backend yang menyimpan ke Firestore setelah giliran selesai.
             text = str(args.get("text") or "").strip()
             if not text:
                 return "Error: Tidak ada fakta yang disimpan (teks kosong)."
@@ -1281,12 +1188,6 @@ def build_system_prompt(base_dir):
     ) + _shared_rules_text()
 
 
-# ---------------------------------------------------------------------------
-# Staging: copy HANYA binary llama-server (kecil) supaya bisa dieksekusi.
-# File model GGUF dibaca langsung dari /kaggle/input — read-only tidak masalah
-# karena model hanya di-mmap (tidak ditulis/dieksekusi). Dulu seluruh folder
-# model ikut di-copy (GB-an) di tiap boot; itu yang bikin boot lama.
-# ---------------------------------------------------------------------------
 def _stage_model_assets(base_dir):
     bin_dst = os.path.join(base_dir, "llama_bin")
     if not os.path.isdir(bin_dst):
@@ -1339,9 +1240,6 @@ def start_llama_server(base_dir, port, max_ctx):
 
 
 def _warmup_model(api_url, base_dir):
-    """Hot reload: prefill system prompt sekali setelah model naik, supaya chat
-    pertama tidak membayar prefill dingin. Gagal warmup tidak menggagalkan boot:
-    chat pertama tetap jalan, hanya lebih lambat."""
     try:
         payload = {"messages": [{"role": "system", "content": build_system_prompt(base_dir)},
                                  {"role": "user", "content": "hi"}],
@@ -1369,8 +1267,6 @@ def wait_ready(proc, port, secs=300):
     return False
 
 
-# Label tampilan berpikir/bertindak mengikuti bahasa user (id/en).
-# Tambah bahasa baru = tambah satu entri di sini + AGENT_PROCESS_STRINGS di frontend.
 AGENT_STRINGS = {
     "id": {
         "tools": {
@@ -1440,11 +1336,6 @@ def _agent_strings(language):
     return AGENT_STRINGS["id"]
 
 
-# TIDAK ADA batas angka langkah di sini — berhentinya mengikuti cara otak manusia:
-# loop jalan sampai model sendiri memutuskan menjawab. Yang menghentikan paksa
-# hanya pola "mentok": mengulang panggilan yang sama persis (hasilnya sudah
-# diketahui tidak berubah), atau gagal dengan cara yang sama berulang kali.
-# Batas alami yang tersisa: konteks model (32768 token) dan tombol Stop user.
 _OUTPUT_DIR = os.path.join(BASE_DIR, "out")
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 
@@ -1455,7 +1346,6 @@ def _short(text, limit=600):
 
 
 def _split_thinking(message):
-    """Pisahkan teks berpikir dari teks yang layak tampil sebagai jawaban."""
     content = message.get("content") or ""
     thought = str(message.get("reasoning_content") or "").strip()
     found = _THINK_RE.findall(content)
@@ -1472,8 +1362,6 @@ def _split_thinking(message):
 def _describe_tool(fn_name, args, language="id"):
     strings = _agent_strings(language)
     label = strings["tools"].get(fn_name, f"{strings['running_tool']} {fn_name}…")
-    # Detail-nya dari helper shared (agent_shared.tool_detail) supaya cloud
-    # dan worker menampilkan perintah yang sama persis.
     return label, tool_detail(fn_name, args)
 
 
@@ -1501,18 +1389,10 @@ _JUNK_FENCE_RE = re.compile(r"```(?:\w+)?[ \t]*\r?\n?\s*(?:undefined|null|None)\
 
 
 def _clean_final_text(answer):
-    """Bersihkan jawaban akhir dari sampah yang model Local selipkan di tiap
-    giliran (terbukti di screenshot 2026-11-26: blok hitam ```undefined```
-    + bubble `</parameter> </function> </tool_call>` muncul di SEMUA jawaban
-    Local — gambar kucing, bikin file, kirim file). Dipakai di semua jalur
-    return run_agent_turn supaya teks yang tersimpan di chat sudah bersih;
-    token yang sudah ter-streaming live tidak bisa ditarik lagi, tapi pesan
-    final yang menetap di riwayat jadi benar."""
     text = answer or ""
     text = _TOOL_CALL_BLOCK_RE.sub("", text)
     text = _TOOL_CALL_TAG_RE.sub("", text)
     text = _JUNK_FENCE_RE.sub("", text)
-    # Baris yang isinya hanya "undefined" (di luar pagar) juga bukan jawaban.
     lines = [ln for ln in text.split("\n") if ln.strip().lower() != "undefined"]
     text = "\n".join(lines)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
@@ -1520,11 +1400,6 @@ def _clean_final_text(answer):
 
 
 def _append_missing_markers(answer, before, written=None):
-    """File baru/berubah di /kaggle/working/out yang lupa diberi marker tetap dikirim ke chat.
-    `written`: file yang ditulis tool write_file di giliran ini (di luar out/,
-    mis. /kaggle/working/file1.txt saat user minta file di workspace) — ikut
-    ditempeli marker supaya "kirim 4 file" benar-benar mengirim, bukan cuma
-    kartu yang mengklaim sudah siap."""
     answer = _clean_final_text(answer or "")
     after = _snapshot_out()
     changed = [p for p, mtime in after.items() if before.get(p) != mtime]
@@ -1540,28 +1415,19 @@ def _append_missing_markers(answer, before, written=None):
 
 
 def _fmt_tokens(n, language):
-    # 1.240 (id) vs 1,240 (en).
     grouped = f"{int(n):,}"
     return grouped.replace(",", ".") if str(language or "").startswith("id") else grouped
 
 
 def _build_context_note(context):
-    """Catatan [KONTEKS SAAT INI] di tiap giliran — built by the shared builder
-    (see the SHARED block, generated from modules/agent_shared.py), the same
-    one the Cloud agent uses for its [CURRENT CONTEXT] note."""
-    return build_context_note(context, lang="id", side="worker")
+    return build_context_note(context, side="worker")
 
 
 class _TurnCancelled(Exception):
-    """User menekan Berhenti di tengah stream model — bukan error, jangan retry."""
     pass
 
 
 def _llm_call(api_url, history, with_tools=True, on_token=None, cancelled=None):
-    # repeat_penalty menahan model mengulang kata/kalimat yang sama; tanpa ini
-    # suhu rendah (0.25) membuatnya terus memilih token yang sama.
-    # cache_prompt: awalan yang sama (system prompt + riwayat) dipakai ulang dari
-    # KV cache, bukan dihitung dari nol di tiap panggilan.
     payload = {"messages": history, "max_tokens": -1, "temperature": 0.25,
                "repeat_penalty": 1.1, "cache_prompt": True, "stream": False}
     if with_tools:
@@ -1575,8 +1441,6 @@ def _llm_call(api_url, history, with_tools=True, on_token=None, cancelled=None):
         message = ((body.get("choices") or [{}])[0].get("message")) or {}
         usage = body.get("usage") or {}
         return message, usage
-    # Live stream: baca SSE llama-server token demi token, teruskan tiap delta
-    # ke on_token supaya chat tampil sambil jalan, bukan menunggu selesai.
     payload["stream"] = True
     payload["stream_options"] = {"include_usage": True}
     req = urllib.request.Request(api_url, data=json.dumps(payload).encode(),
@@ -1588,8 +1452,6 @@ def _llm_call(api_url, history, with_tools=True, on_token=None, cancelled=None):
         with urllib.request.urlopen(req, timeout=600) as resp:
             for raw_line in resp:
                 if cancelled and cancelled():
-                    # User menekan Berhenti: putus stream sekarang, jangan tunggu
-                    # ronde ini selesai — worker langsung bebas untuk job berikut.
                     raise _TurnCancelled()
                 line = raw_line.decode("utf-8", errors="ignore").strip()
                 if not line.startswith("data:"):
@@ -1632,10 +1494,8 @@ def _llm_call(api_url, history, with_tools=True, on_token=None, cancelled=None):
             message["tool_calls"] = tool_calls
         return message, usage
     except _TurnCancelled:
-        # User menekan Berhenti: jangan retry non-streaming, langsung berhenti.
         raise
     except Exception:
-        # Stream putus di tengah: ulangi sekali tanpa stream supaya jawaban tetap lengkap.
         req = urllib.request.Request(api_url, data=json.dumps({**payload, "stream": False}).encode(),
                                       headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=600) as resp:
@@ -1646,14 +1506,9 @@ def _llm_call(api_url, history, with_tools=True, on_token=None, cancelled=None):
 
 
 def _fallback_summary(ran_tools):
-    # Shared definition (see the SHARED block, generated from agent_shared.py):
-    # same summary the Cloud agent falls back to when a turn ends empty.
     return fallback_summary(ran_tools, "id")
 
 
-# Self-check giliran tanpa tool: bukan pola kata — model sendiri yang menilai
-# apakah permintaan user sudah selesai. Sekali per giliran; ronde cek tidak
-# di-stream ke user (isinya cuma vonis singkat, bukan jawaban akhir).
 _SELF_CHECK_MESSAGE = (
     "Periksa sebentar: apakah permintaan user di atas sudah benar-benar selesai? "
     "Kalau ada aksi yang diminta user tapi belum kamu jalankan — mencari, menulis "
@@ -1694,7 +1549,7 @@ def run_agent_turn(history, api_url, base_dir, user_content, on_activity=None, o
             except Exception:
                 pass
 
-    segment = {"n": 0}  # tiap panggilan model = satu segmen stream (sapaan, jawaban akhir, ...)
+    segment = {"n": 0}
 
     def _stream_call(with_tools):
         segment["n"] += 1
@@ -1707,31 +1562,27 @@ def run_agent_turn(history, api_url, base_dir, user_content, on_activity=None, o
     out_before = _snapshot_out()
     history.append({"role": "user", "content": _build_context_note(context)})
     history.append({"role": "user", "content": user_content})
-    # Ingatan kerja, bukan hitungan: panggilan apa yang sudah dicoba dan apa hasilnya,
-    # supaya pengulangan bisa dikenali dari polanya, bukan dari angkanya.
-    seen_calls = {}       # signature panggilan identik -> hasil terakhirnya
-    warned_repeats = set()  # signature yang sudah sekali diperingatkan karena diulang
-    last_tool_sig = None  # signature tool terakhir — anti-ulang hanya berlaku
-    # untuk panggilan identik yang BERURUTAN (lihat di bawah).
-    written_files: list[str] = []  # file yang ditulis write_file di giliran ini
-    ran_tools = []        # (nama tool, detail, ok, preview)
-    last_error = None     # signature error terakhir, untuk mengenali jalan buntu yang sama
+    seen_calls = {}
+    warned_repeats = set()
+    last_tool_sig = None
+    written_files: list[str] = []
+    ran_tools = []
+    last_error = None
     empty_retry = False
-    self_check_done = False  # self-check giliran tanpa tool, sekali per giliran
-    pending_first_visible = None  # jawaban pertama yang ditahan selama self-check
-    check_round = False  # ronde saat ini adalah ronde self-check (jangan di-stream)
+    self_check_done = False
+    pending_first_visible = None
+    check_round = False
     stuck_reason = None
-    opening_sent = False  # sapaan pembuka dikirim sekali, sebelum tool pertama jalan
-    total_tokens = 0       # akumulasi total_tokens dari semua panggilan model di jawaban ini
-    prompt_tokens = 0      # akumulasi prompt_tokens (input) dari semua panggilan model
-    completion_tokens = 0  # akumulasi completion_tokens (output) dari semua panggilan model
+    opening_sent = False
+    total_tokens = 0
+    prompt_tokens = 0
+    completion_tokens = 0
 
     def _report_tokens():
         total = total_tokens if total_tokens > 0 else prompt_tokens + completion_tokens
         if total <= 0:
             return
         if prompt_tokens <= 0 and completion_tokens <= 0:
-            # llama-server tidak mengembalikan rincian input/output: tampilkan total saja seperti dulu.
             title = f"{strings['tokens_used']}: {_fmt_tokens(total, language)}"
         else:
             parts = []
@@ -1743,14 +1594,11 @@ def run_agent_turn(history, api_url, base_dir, user_content, on_activity=None, o
             title = f"{strings['tokens_used']}: {' · '.join(parts)}"
         _step(_new_id(), kind="info", title=title, status="done")
 
-    # Loop jalan sampai model sendiri memutuskan menjawab — seperti manusia yang
-    # berhenti saat merasa sudah cukup, bukan karena kuota langkah habis.
     while True:
         think_id = _new_id()
         _act(strings["thinking"])
         _step(think_id, kind="thinking", title=strings["thinking"], status="running")
         if cancelled and cancelled():
-            # User menekan Berhenti selagi model sedang berpikir.
             history.append({"role": "assistant", "content": strings["cancelled"]})
             _step(_new_id(), kind="info", title=strings["cancelled"], status="done")
             _report_tokens()
@@ -1775,8 +1623,6 @@ def run_agent_turn(history, api_url, base_dir, user_content, on_activity=None, o
         tool_calls = message.get("tool_calls") or []
 
         if tool_calls and pending_first_visible and not opening_sent:
-            # Jawaban pertama tadi adalah sapaannya — kirim sebagai opening,
-            # baru tool jalan. Vonis ronde cek sendiri bukan sapaan.
             opening_sent = True
             if on_opening:
                 try:
@@ -1786,8 +1632,6 @@ def run_agent_turn(history, api_url, base_dir, user_content, on_activity=None, o
             pending_first_visible = None
 
         if tool_calls and visible and not opening_sent:
-            # Sapa dulu sebelum bertindak: kirim isi jawaban pertama model sebagai
-            # pesan sapaan ke user, baru setelah itu tool mulai jalan.
             opening_sent = True
             if on_opening:
                 try:
@@ -1803,15 +1647,9 @@ def run_agent_turn(history, api_url, base_dir, user_content, on_activity=None, o
                 history.append({"role": "user", "content": empty_retry_message("id")})
                 continue
             if pending_first_visible is not None:
-                # Ronde self-check selesai tanpa tool: model menilai permintaan
-                # sudah selesai — jawaban pertama tadi yang jadi jawaban akhir,
-                # bukan vonis singkatnya.
                 visible = pending_first_visible
                 pending_first_visible = None
             elif not ran_tools and not self_check_done and visible:
-                # Giliran ini belum menjalankan tool sama sekali. Tahan jawaban
-                # pertama, tanya model sekali apakah permintaan user sudah
-                # benar-benar selesai — vonisnya yang menentukan, bukan pola kata.
                 self_check_done = True
                 pending_first_visible = visible
                 check_round = True
@@ -1823,7 +1661,6 @@ def run_agent_turn(history, api_url, base_dir, user_content, on_activity=None, o
             _report_tokens()
             return _append_missing_markers(visible or _fallback_summary(ran_tools), out_before, written_files)
 
-        # Normalisasi tool_calls supaya riwayat selalu valid (id & arguments string).
         for tc in tool_calls:
             tc.setdefault("type", "function")
             tc["id"] = tc.get("id") or f"call_{uuid.uuid4().hex[:10]}"
@@ -1854,25 +1691,12 @@ def run_agent_turn(history, api_url, base_dir, user_content, on_activity=None, o
             if parse_error:
                 result = invalid_args_message(fn_name, parse_error, "id")
             elif sig == last_tool_sig and sig in warned_repeats:
-                # Sudah sekali diperingatkan tapi tetap mengulang hal yang sama persis:
-                # otaknya muter, sudahi putaran ini dengan jawaban akhir.
                 repeat_after_warning = True
                 result = repeat_stop_message(fn_name, "id")
             elif sig == last_tool_sig and sig in seen_calls:
-                # Pertama kali mengulang: ingatkan bahwa hasilnya sudah diketahui,
-                # jangan jalankan ulang — kasih hasil lamanya supaya model bisa lanjut
-                # dengan cara lain, atau langsung menjawab.
                 warned_repeats.add(sig)
                 result = repeat_warning(seen_calls[sig], "id")
             else:
-                # Anti-ulang hanya untuk panggilan identik BERURUTAN. Panggilan
-                # sama yang muncul lagi SETELAH tool lain (mis. list_dir sesudah
-                # write_file) adalah pengecekan ulang yang sah dan harus
-                # mengembalikan hasil segar — terbukti 2026-11-26: turn "cek apa
-                # ada 4 file" malah dapat teks peringatan, bukan isi folder.
-                # Live run_bash: tiap ~2 detik worker melaporkan ekor output +
-                # detik berjalan — diteruskan sebagai update langkah yang sama
-                # (id sid) supaya Process di chat mengalir, bukan diam.
                 def _bash_progress(elapsed, tail, _sid=sid, _label=label, _detail=detail):
                     _act(f"{_label.rstrip('…')} · {elapsed} detik di Kaggle")
                     _step(_sid, kind="tool", tool="run_bash", title=_label.rstrip("…"),
@@ -1880,8 +1704,6 @@ def run_agent_turn(history, api_url, base_dir, user_content, on_activity=None, o
                 result = exec_tool(fn_name, parsed_args, base_dir=base_dir, cancelled=cancelled,
                                    on_progress=_bash_progress if fn_name == "run_bash" else None)
                 seen_calls[sig] = str(result)
-                # Pencarian gambar: kumpulkan thumbnail-nya untuk strip gambar
-                # di chat (dikirim balik lewat result_body, bukan ditempel di teks).
                 if fn_name == "web_image_search" and search_images_out is not None:
                     for url in search_image_urls(str(result)):
                         if url not in search_images_out and len(search_images_out) < 6:
@@ -1895,8 +1717,6 @@ def run_agent_turn(history, api_url, base_dir, user_content, on_activity=None, o
                 pending_images.append((img_fp, q_img))
                 ok = True
             elif isinstance(result, dict) and "__memory__" in result:
-                # remember: kumpulkan faktanya untuk backend (disimpan ke
-                # Firestore setelah giliran selesai, bukan ditempel di teks).
                 mem_text = str(result["__memory__"]).strip()
                 if memories_out is not None and mem_text and mem_text not in memories_out and len(memories_out) < 50:
                     memories_out.append(mem_text)
@@ -1920,8 +1740,6 @@ def run_agent_turn(history, api_url, base_dir, user_content, on_activity=None, o
             if repeat_after_warning:
                 stuck_reason = f"panggilan '{fn_name}' yang sama diulang setelah diperingatkan"
             elif not ok:
-                # Gagal itu wajar — yang menandakan mentok adalah gagal dengan CARA YANG SAMA.
-                # Selama errornya berubah-ubah, berarti model sedang mencoba metode lain.
                 err_sig = error_signature(fn_name, text_result)
                 if err_sig == last_error:
                     stuck_reason = f"tool '{fn_name}' gagal dengan cara yang sama berulang kali"
@@ -1945,8 +1763,6 @@ def run_agent_turn(history, api_url, base_dir, user_content, on_activity=None, o
         if stuck_reason:
             break
 
-    # Mentok (mengulang hal yang sama / gagal dengan cara yang sama): minta jawaban
-    # akhir TANPA tool, jangan berhenti dengan pesan kosong.
     final_id = _new_id()
     _act(strings["final"])
     _step(final_id, kind="thinking", title=strings["final"], status="running")
@@ -1970,7 +1786,6 @@ def run_agent_turn(history, api_url, base_dir, user_content, on_activity=None, o
 
 
 def run_workspace_job(op, payload, base_dir):
-    """Workspace ops so the Cloud model can also read/write /kaggle/working via this worker."""
     if op == "list":
         return {"ok": True, "result": exec_tool("list_dir", {"path": payload.get("path") or base_dir}, base_dir)}
     if op == "read":
@@ -1999,9 +1814,6 @@ def run_workspace_job(op, payload, base_dir):
     return {"ok": False, "error": f"Operasi workspace '{op}' tidak dikenal"}
 
 
-# ---------------------------------------------------------------------------
-# Headless backend polling loop (this replaces codekaggle.py's input() loop)
-# ---------------------------------------------------------------------------
 def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
     global _ACTIVE_TURN_JOURNAL
     if not IS_KAGGLE:
@@ -2016,7 +1828,7 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
 
     import requests
 
-    gone = {"count": 0}  # berapa kali berturut-turut backend menjawab 410 (sesi hilang)
+    gone = {"count": 0}
 
     def _post(path, json_body=None, timeout=15):
         try:
@@ -2036,19 +1848,16 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
         _post("/agent/local/kaggle-status", {"status": status, "model_id": model_id, "error": error, "phase": phase})
 
     _stop = threading.Event()
-    _cancel_event = threading.Event()  # Berhenti: batalkan jawaban berjalan, worker tetap hidup
-    state = {"proc": None}  # llama-server saat ini (diganti saat restart model)
-    watchdog_restarts = {"n": 0}  # berapa kali watchdog sudah restart server (maks 3)
+    _cancel_event = threading.Event()
+    state = {"proc": None}
+    watchdog_restarts = {"n": 0}
 
     def _shutdown_now(reason):
-        """Dipanggil dari thread heartbeat: berhenti walau main thread sedang sibuk memuat model."""
         print(f"[ai-local] {reason}, mematikan worker.", flush=True)
         try:
             _post("/agent/local/kaggle-poll", {"closing": True, "heartbeat_only": False, "reason": reason[:40]}, timeout=8)
         except Exception:
             pass
-        # Stop is a hard worker shutdown: interrupt every shell process group
-        # spawned by run_bash, then terminate the model server as well.
         for pgid in list(_ACTIVE_COMMAND_GROUPS):
             try: os.killpg(pgid, signal.SIGINT)
             except Exception: pass
@@ -2062,7 +1871,7 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
                 proc_now.terminate()
         except Exception:
             pass
-        os._exit(0)  # kernel Kaggle selesai -> GPU dilepas
+        os._exit(0)
 
     def _heartbeat_loop():
         while not _stop.is_set():
@@ -2072,16 +1881,10 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
             if isinstance(res, dict) and res.get("control") == "cancel":
                 _cancel_event.set()
             if gone["count"] >= 6:
-                # Backend tidak mengenal sesi ini lagi (worker yatim / sesi diganti): jangan buang kuota GPU.
                 _shutdown_now("sesi backend hilang")
             if _stop.wait(2):
                 break
 
-    # Stop saat kernel masih antre: kalau backend sudah tidak mengenal sesi ini
-    # (user menekan Stop selagi kernel antre), jangan buang kuota GPU dengan
-    # memuat paket dan model. Mati sekarang, sebelum heartbeat pertama.
-    # Gangguan jaringan sesaat tidak menghentikan boot: heartbeat yang akan
-    # menangkap sesi yang benar-benar sudah hilang.
     try:
         cfg = requests.get(
             f"{backend_url}/agent/local/kaggle-config",
@@ -2095,9 +1898,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
     except Exception:
         pass
 
-    # Tanpa batas idle: worker hidup selama Kaggle membiarkan kernel jalan.
-    # Matinya hanya kalau user menekan Stop, sesi backend hilang, error,
-    # atau Kaggle sendiri yang mengakhiri kernel.
     base_dir = BASE_DIR
     os.makedirs(base_dir, exist_ok=True)
     proc = None
@@ -2107,7 +1907,7 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
     try:
         _status("booting", phase="worker")
         _status("booting", phase="packages")
-        _prepare_work_dirs()  # paket berat dipasang lazy saat pertama baca dokumen/media
+        _prepare_work_dirs()
         _status("booting", phase="model")
         proc, log_file, model_id = start_llama_server(base_dir, DEFAULT_PORT, DEFAULT_MAX_CTX)
         state["proc"] = proc
@@ -2130,13 +1930,10 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
             job = job_res.get("job") if isinstance(job_res, dict) else None
             control = job_res.get("control") if isinstance(job_res, dict) else None
             if control == "stop":
-                # Stop harus bekerja walau thread heartbeat sedang tertahan:
-                # loop utama juga melihat perintah stop di tiap poll-nya.
                 print("[ai-local] stop diminta user.", flush=True)
                 _post("/agent/local/kaggle-poll", {"closing": True, "heartbeat_only": False, "reason": "stop"}, timeout=10)
                 break
             if control == "restart":
-                # Restart di tempat: muat ulang model di worker yang SAMA (tanpa kernel Kaggle baru).
                 print("[ai-local] restart model diminta user.", flush=True)
                 _status("booting", phase="model")
                 try:
@@ -2159,15 +1956,9 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
                 _status("ready", model_id=model_id)
                 continue
             if gone["count"] >= 6:
-                # Backend sudah tidak mengenal sesi ini (restart / user menjalankan ulang worker baru).
-                # Berhenti supaya GPU Kaggle tidak terbuang sia-sia.
                 print("[ai-local] sesi backend hilang, mematikan worker.", flush=True)
                 break
             if proc is not None and proc.poll() is not None:
-                # Watchdog: llama-server mati diam-diam setelah boot. Tanpa ini,
-                # worker tetap lapor Ready dan chat nge-hang sampai timeout.
-                # Restart server di tempat; kalau mati berulang, serahkan sebagai
-                # error yang kelihatan daripada restart tanpa henti.
                 server_tail = ""
                 if os.path.exists("/tmp/server.log"):
                     with open("/tmp/server.log", "r", errors="ignore") as lf:
@@ -2191,8 +1982,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
                 _status("ready", model_id=model_id)
                 continue
             if not job:
-                # A cancel received while no job was active is stale; do not
-                # let it cancel the next request from the user.
                 _cancel_event.clear()
                 time.sleep(2.5)
                 continue
@@ -2220,9 +2009,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
                             _post("/agent/local/kaggle-activity", {"opening": (text or "").strip()[:600]}, timeout=5)
                         except Exception:
                             pass
-                    # Live stream: teruskan token ke backend (di-throttle supaya tidak
-                    # membanjiri HTTP: flush tiap ~150ms atau tiap 400 karakter).
-                    # Segmen = satu panggilan model; ganti segmen -> flush sisa segmen lama.
                     _stream_state = {"buf": "", "seg": 0, "last_flush": 0.0}
                     def _report_stream(delta, segment):
                         try:
@@ -2241,11 +2027,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
                         except Exception:
                             pass
                     job_strings = _agent_strings(payload.get("language"))
-                    # Riwayat bersama: sinkronisasi history worker dari percakapan
-                    # yang dilihat user (cloud + lokal), supaya lokal paham apa yang
-                    # cloud kerjakan dan sebaliknya. Detail tool-call di dalam satu
-                    # giliran tetap tercatat selama giliran itu; giliran berikut
-                    # sinkron lagi dari riwayat bersama.
                     shared = payload.get("history") or []
                     if isinstance(shared, list) and shared:
                         synced = [{"role": "system", "content": build_system_prompt(base_dir)}]
@@ -2258,8 +2039,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
                                 synced.append({"role": role, "content": shared_content[:8000]})
                         history = synced
                     _post("/agent/local/kaggle-activity", {"activity": job_strings["understanding"], "reset": True}, timeout=5)
-                    # Nama AI mengikuti model yang benar-benar ter-load di worker
-                    # (bukan nama yang diketik di kode) — dikirim lewat konteks.
                     base_ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
                     job_context = {**base_ctx, "agent_model": model_id}
                     search_images: list[str] = []
@@ -2293,9 +2072,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
                     out = run_workspace_job(payload.get("op"), payload.get("op_payload") or {}, base_dir)
                     _post("/agent/local/kaggle-result", {"job_id": job_id, "ok": out.get("ok", False), "result": out})
                 elif job_type == "tool":
-                    # Satu tool call dari model cloud: eksekusi langsung, tanpa
-                    # giliran agen. Tidak masuk ke history percakapan worker —
-                    # cloud yang memegang pembahasannya dan menerima hasilnya.
                     _discard_turn_changes()
                     _ACTIVE_TURN_JOURNAL = {"dir": tempfile.mkdtemp(prefix="wartha-agent-tool-rollback-"), "entries": {}}
                     if _cancel_event.is_set():
@@ -2309,14 +2085,8 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
                         else:
                             _discard_turn_changes()
                     if isinstance(result_text, dict) and "__memory__" in result_text:
-                        # remember via tool job langsung: cloud tidak pernah
-                        # mengirim ini (ditangani di backend), tapi jangan
-                        # kembalikan repr dict mentah kalau sampai terjadi.
                         _post("/agent/local/kaggle-result", {"job_id": job_id, "ok": True, "result": {"content": f"Ingatan tersimpan: {result_text['__memory__']}"}})
                     elif isinstance(result_text, dict) and "__image_payload__" in result_text:
-                        # inspect_image: hand the cloud model the image itself
-                        # (base64), not the dict repr — otherwise the image never
-                        # reaches it. run_kaggle_tool passes the image through.
                         img_fp = result_text["__image_payload__"]
                         img_q = result_text.get("question") or ""
                         try:
@@ -2334,8 +2104,6 @@ def run_kaggle_worker(session_id=None, backend_url=None, worker_token=None):
             except Exception as exc:
                 _post("/agent/local/kaggle-result", {"job_id": job_id, "ok": False, "error": _clean_err(exc)[:500]})
             finally:
-                # Cancellation is scoped to one job. Clear it only after that
-                # job has finished so a late signal cannot be lost at startup.
                 _cancel_event.clear()
 
         _post("/agent/local/kaggle-poll", {"closing": True, "heartbeat_only": False}, timeout=10)

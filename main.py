@@ -1,4 +1,4 @@
-# /warthadev-backend/main.py
+# main.py
 import os
 import sys
 import time
@@ -194,5 +194,5 @@ if __name__ == "__main__":
         port=port,
         proxy_headers=True,
         forwarded_allow_ips="*",
-        workers=1  # sesi (torrent/universal) disimpan di memori proses, jadi harus 1 worker
+        workers=1
     )

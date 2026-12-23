@@ -8,7 +8,6 @@ from typing import Dict, List
 logger = logging.getLogger(__name__)
 
 DOWNLOAD_ROOT = os.environ.get("TORRENT_DOWNLOAD_DIR", "/tmp/wartha-torrents")
-MIN_FREE_DISK_MB = int(os.environ.get("MIN_FREE_DISK_MB", "100"))
 
 _SAFE_CLEAN_PATHS = [
     "/tmp/wartha-torrents",

@@ -1,4 +1,4 @@
-"""Per-user Kaggle credentials for Downloader workers."""
+# modules/kaggle_settings.py
 from __future__ import annotations
 
 import re
@@ -19,7 +19,6 @@ class KaggleCredentialsPayload(BaseModel):
 
 
 def authenticate_user(authorization: str | None) -> str:
-    """Verify a Firebase ID token and return its UID."""
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Authentication required")
     try:
@@ -36,7 +35,6 @@ def authenticate_user(authorization: str | None) -> str:
 
 
 def get_user_credentials(uid: str) -> dict[str, str] | None:
-    """Read only this user's saved Kaggle credentials from their Firestore document."""
     snapshot = init_firestore().collection("users").document(uid).get()
     data = snapshot.to_dict() if snapshot.exists else {}
     saved = (data or {}).get("kaggleCredentials")
@@ -55,7 +53,6 @@ def read_credentials(authorization: str | None = Header(default=None)):
     credentials = get_user_credentials(uid)
     if not credentials:
         return {"configured": False, "credentials": None}
-    # Plaintext readback is intentional: the signed-in owner can view/manage their own token.
     return {
         "configured": True,
         "credentials": {"username": credentials["username"], "apiToken": credentials["api_token"]},

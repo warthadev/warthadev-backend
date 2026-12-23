@@ -1,23 +1,4 @@
 # modules/agent_memory.py
-"""Per-user AI memory + instructions, stored in Firestore under users/{uid}.
-
-Data model (same users/{uid} document that already holds the Kaggle
-credentials and the OpenRouter key records):
-- ``aiInstructions``: one free-text field the user writes themself in
-  Settings (e.g. "always answer in Indonesian", "I am a programmer").
-- ``aiMemories`` subcollection: one document per saved fact, each
-  ``{text, source, createdAt}`` where source is "ai" (saved by the agent
-  through the ``remember`` tool) or "user" (typed in Settings).
-
-Caps keep the injected context small: at most 50 entries, 500 chars each,
-4000 chars total injected into one chat; instructions at most 2000 chars.
-Reads never fail a chat — any Firestore error returns empty memory.
-
-The frontend never talks to Firestore directly for this: it calls the
-/api endpoints in modules/agent.py, which verify the Firebase ID token
-first (``_claims``) and only ever touch that user's own document.
-Deleting a memory deletes its document for real (not just from display).
-"""
 from __future__ import annotations
 
 from typing import Any
@@ -63,9 +44,6 @@ def _entry_to_dict(doc) -> dict[str, Any]:
 
 
 def load_memory_context(user_id: str) -> dict[str, Any]:
-    """What goes into the per-chat context note: instructions + memories,
-    newest first, capped so one chat never carries more than
-    MEMORY_INJECT_MAX_CHARS of memory. Returns {} on any error."""
     try:
         snapshot = _user_doc(user_id).get()
         data = snapshot.to_dict() if snapshot.exists else {}
@@ -98,8 +76,6 @@ def load_memory_context(user_id: str) -> dict[str, Any]:
 
 
 def get_all(user_id: str) -> dict[str, Any]:
-    """Full memory state for the Settings page: instructions + every entry,
-    newest first."""
     snapshot = _user_doc(user_id).get()
     data = snapshot.to_dict() if snapshot.exists else {}
     data = data or {}
@@ -115,16 +91,12 @@ def get_all(user_id: str) -> dict[str, Any]:
 
 
 def save_instructions(user_id: str, text: Any) -> str:
-    """Store the user's own instructions (empty clears them)."""
     cleaned = _clean_text(text, INSTRUCTIONS_MAX_CHARS)
     _user_doc(user_id).set({"aiInstructions": cleaned}, merge=True)
     return cleaned
 
 
 def save_memory(user_id: str, text: Any, source: str = "ai") -> dict[str, Any] | None:
-    """Save one memory entry. Returns the saved entry dict, or None for empty
-    text. When already at MEMORY_MAX_ENTRIES, the oldest entry is deleted
-    first so the list never grows past the cap."""
     cleaned = _clean_text(text, MEMORY_MAX_ENTRY_CHARS)
     if not cleaned:
         return None
@@ -145,7 +117,6 @@ def save_memory(user_id: str, text: Any, source: str = "ai") -> dict[str, Any] |
 
 
 def delete_memory(user_id: str, memory_id: str) -> bool:
-    """Delete one memory document for real. True when it existed."""
     doc_ref = _memories_ref(user_id).document(memory_id)
     if not doc_ref.get().exists:
         return False

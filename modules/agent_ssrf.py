@@ -1,3 +1,4 @@
+# modules/agent_ssrf.py
 from __future__ import annotations
 
 import asyncio
@@ -111,7 +112,6 @@ async def validate_router_base_url(value: str) -> RouterTarget:
 
 
 class PinnedPublicResolver(aiohttp.abc.AbstractResolver):
-    """Resolve only the previously validated host to its pinned public addresses."""
 
     def __init__(self, target: RouterTarget):
         self._host = target.host

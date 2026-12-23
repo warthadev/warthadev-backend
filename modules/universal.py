@@ -19,7 +19,6 @@ from . import kaggle_runner
 from .kaggle_settings import authenticate_user, get_user_credentials
 import requests
 from bs4 import BeautifulSoup
-import gdown
 
 logger = logging.getLogger(__name__)
 
@@ -227,7 +226,6 @@ def _resolve_gdrive(url: str) -> Dict[str, Any]:
 
 
 def _site_from_info(info: Dict[str, Any]) -> Optional[str]:
-    """Site name as yt-dlp recognises it (e.g. 'youtube', 'tiktok'); None for the generic extractor."""
     raw = str((info or {}).get("extractor") or (info or {}).get("extractor_key") or "").strip().lower()
     name = re.sub(r"[^a-z0-9-]", "", raw.split(":")[0])[:20]
     return name if name and name != "generic" else None
@@ -346,14 +344,12 @@ def _require_worker_token(session: Dict[str, Any], supplied: str | None) -> None
 
 
 def _lookup_owner_by_worker_token(session_id: str, worker_token: str | None) -> str:
-    """Cari owner_uid dari session universal maupun torrent menggunakan worker_token yang sah."""
     with _sessions_lock:
         sess = _sessions.get(session_id)
         if sess:
             _require_worker_token(sess, worker_token)
             return str(sess.get("owner_uid") or "")
 
-    # Fallback cek session torrent jika sesi awal worker berasal dari mode torrent
     from . import torrent as torrent_mod
     with torrent_mod._sessions_lock:
         tsess = torrent_mod._sessions.get(session_id)
@@ -415,9 +411,6 @@ async def universal_kaggle_start(request: Request, authorization: str | None = H
     if repo_type not in {"dataset", "model", "space"}:
         raise HTTPException(400, "repo_type not valid")
 
-    # Always allocate a fresh session for each submitted URL/download.
-    # Reuse the Kaggle notebook at worker level through kaggle_runner's queue,
-    # never by overwriting a session that may still be active or polled.
     worker_token = secrets.token_urlsafe(32)
     _cleanup_stale_sessions()
     now = time.time()
@@ -573,7 +566,6 @@ async def universal_kaggle_worker_next(
     session_id: str = Query(...),
     worker_token: str | None = Header(default=None, alias="X-Kaggle-Worker-Token"),
 ):
-    """Heartbeat + ambil sesi berikutnya dari antrean worker user (tanpa boot ulang notebook)."""
     owner_uid = _lookup_owner_by_worker_token(session_id, worker_token)
     try:
         body = await request.json()

@@ -96,16 +96,6 @@ class HFMoveItem(BaseModel):
         return v.strip()
 
 
-class HFMoveBulkRequest(HFBulkRequest):
-    moves: List[HFMoveItem]
-
-    @validator("moves")
-    def validate_moves(cls, v: List[HFMoveItem]) -> List[HFMoveItem]:
-        if not v:
-            raise ValueError("moves must not be empty")
-        return v
-
-
 class HFMoveBulkAnyRequest(HFBulkRequest):
     src_paths: List[str]
     dst_folder: str = ""
@@ -983,8 +973,6 @@ async def delete_files(request: HFDeleteRequest):
         from huggingface_hub import CommitOperationDelete
 
         if request.ignore_missing:
-            # Dipakai untuk thumbs: tidak semua file punya thumb, dan satu path
-            # yang tidak ada bikin seluruh commit delete gagal. Filter dulu.
             existing: set = set()
             try:
                 infos = api.get_paths_info(
@@ -1136,8 +1124,6 @@ async def cross_copy(request: HFCrossCopyRequest):
             and src_repo_type == dst_repo_type
         )
         if same_repo:
-            # HF menolak src_repo_id yang sama dengan repo tujuan
-            # ("Source and target must be different repositories").
             copy_operations.append(
                 CommitOperationCopy(
                     src_path_in_repo=src_path,
