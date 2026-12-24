@@ -497,6 +497,25 @@ async def telegram_logout(request: Request):
     return {"status": "logged out"}
 
 
+@router.get("/api_id")
+async def telegram_api_id():
+    api_id_raw = os.environ.get("TELEGRAM_API_ID")
+    try:
+        api_id = int(api_id_raw) if api_id_raw else 0
+    except ValueError:
+        api_id = 0
+    if api_id <= 0:
+        raise HTTPException(status_code=503, detail="Telegram API id not configured")
+    return {"api_id": api_id}
+
+
+@router.post("/release_session")
+async def telegram_release_session(request: Request):
+    session = _get_session_from_request_or_query(request)
+    await disconnect_client(session)
+    return {"status": "released"}
+
+
 @router.get("/health")
 async def health():
     api_id = os.environ.get("TELEGRAM_API_ID")
