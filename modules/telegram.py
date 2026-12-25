@@ -639,6 +639,26 @@ async def telegram_release_session(request: Request):
     return {"status": "released"}
 
 
+@router.post("/direct_log")
+async def telegram_direct_log(request: Request):
+    """Beacon diagnostik stream langsung dari browser: hanya step/ok/
+    elapsed/reason singkat, dicetak ke log Render. Tanpa session/token/
+    identitas chat, dan tidak pernah membawa byte video."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    step = str(data.get("step", "?"))[:48]
+    ok = bool(data.get("ok"))
+    try:
+        elapsed = int(data.get("elapsed_ms") or 0)
+    except (TypeError, ValueError):
+        elapsed = 0
+    reason = str(data.get("reason", ""))[:160]
+    print(f"[telegram-direct] step={step} ok={ok} elapsed_ms={elapsed} reason={reason!r}")
+    return {"status": "logged"}
+
+
 @router.get("/health")
 async def health():
     api_id = os.environ.get("TELEGRAM_API_ID")
