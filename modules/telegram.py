@@ -38,6 +38,13 @@ entity_cache: OrderedDict = OrderedDict()
 dialogs_cache: Optional[List[dict]] = None
 dialogs_cache_time: float = 0
 
+# Gap-repair scan: listing membaca metadata Firestore + pesan terbaru saja,
+# jadi indeks yang terhapus backend lama tidak pernah kembali. Scan terbatas
+# pesan terakhir di-merge ke listing (TTL per chat+session) untuk memulihkannya.
+REPAIR_SCAN_LIMIT = 300
+REPAIR_SCAN_TTL = 600
+repair_scan_cache: Dict[str, Tuple[float, List[dict]]] = {}
+
 
 def _session_key(session_string: str) -> str:
     if not session_string:
@@ -65,9 +72,10 @@ def _get_session_from_request_or_query(request: Request) -> str:
     raise HTTPException(status_code=401, detail="Telegram session not provided")
 
 
-# File besar memang hanya hidup di Telegram; metadata Firestore bukan syarat
-# streaming. Di atas batas ini metadata tidak disimpan ke Firestore sama sekali.
-FIRESTORE_METADATA_MAX_BYTES = 200 * 1024 * 1024
+# Byte file hanya hidup di Telegram dan streaming tidak butuh Firestore.
+# Yang disimpan ke Firestore hanya metadata listing kecil (id/nama/ukuran/dll)
+# untuk SEMUA ukuran file; tanpa itu file besar hilang dari listing berikutnya
+# karena listing membaca cache Firestore + pesan yang lebih baru saja.
 
 
 def parse_range_header(range_header: Optional[str], file_size: int):
@@ -133,11 +141,8 @@ async def _resolve_stream_media(request: Request, chat_id: int, message_id: int)
 
 
 def _save_metadata_quiet(chat_id: int, message_id: int, file_data: dict):
-    """Simpan metadata listing ke Firestore hanya untuk file kecil; file besar
-    tidak menyentuh Firestore. Kegagalan tidak fatal dan tidak spam log."""
-    size = file_data.get("size") or 0
-    if size > FIRESTORE_METADATA_MAX_BYTES:
-        return
+    """Simpan metadata listing (bukan byte file) ke Firestore untuk semua
+    ukuran file. Kegagalan tidak fatal dan tidak spam log."""
     try:
         save_file(chat_id, message_id, file_data)
     except Exception as e:
@@ -312,6 +317,45 @@ async def chat_has_any_file(client: TelegramClient, chat_id: int, scan_limit: in
         chat_has_files_cache[cache_key] = False
         _evict_lru(chat_has_files_cache, HAS_FILES_CACHE_MAX)
         return False
+
+
+
+def _file_data_from_msg(msg, info) -> dict:
+    _, size, mime_type, filename, media_type, duration, width, height = info
+    return {
+        "id": msg.id,
+        "name": filename,
+        "size": size,
+        "media_type": media_type,
+        "mime_type": mime_type,
+        "duration": duration,
+        "width": width,
+        "height": height,
+        "caption": msg.message or None,
+        "date": int(msg.date.timestamp()) if msg.date else None,
+    }
+
+
+async def _repair_scan_files(client: TelegramClient, entity, chat_id: int, session: str) -> List[dict]:
+    """Scan terbatas pesan terakhir untuk memulihkan indeks listing yang
+    hilang dari Firestore (mis. terhapus jalur 410 backend lama). Hasil
+    di-cache TTL per chat+session supaya load berulang tetap ringan."""
+    cache_key = f"{chat_id}_{_session_key(session)}"
+    now = time.time()
+    hit = repair_scan_cache.get(cache_key)
+    if hit and (now - hit[0]) < REPAIR_SCAN_TTL:
+        return hit[1]
+    files = []
+    async for msg in client.iter_messages(entity, limit=REPAIR_SCAN_LIMIT):
+        if isinstance(msg, MessageService):
+            continue
+        if msg.media and isinstance(msg.media, MessageMediaWebPage):
+            continue
+        info = resolve_media_info(msg)
+        if info:
+            files.append(_file_data_from_msg(msg, info))
+    repair_scan_cache[cache_key] = (now, files)
+    return files
 
 
 async def load_chat_files_full(client: TelegramClient, chat_id: int, limit: int = None) -> List[dict]:
@@ -621,37 +665,35 @@ async def get_chat_files(request: Request, chat_id: int, limit: int = None):
     session = _get_session_from_request_or_query(request)
     client = await get_telegram_client(session)
     try:
-        cached_files = get_files(chat_id)
+        cached_files = get_files(chat_id) or []
         last_id = get_max_message_id(chat_id)
         entity = await resolve_entity(client, chat_id)
         if not entity:
             raise HTTPException(404, "Chat not found")
+
+        by_id = {f["id"]: f for f in cached_files}
+        recovered = 0
+
+        def merge(file_data: dict):
+            nonlocal recovered
+            if file_data["id"] not in by_id:
+                by_id[file_data["id"]] = file_data
+                recovered += 1
+                _save_metadata_quiet(chat_id, file_data["id"], file_data)
+
+        # Pesan yang lebih baru dari indeks terakhir (file yang baru masuk).
         new_files = []
-        cached_ids = {f["id"] for f in (cached_files or [])}
         async for msg in client.iter_messages(entity, min_id=last_id, limit=20):
             if isinstance(msg, MessageService):
                 continue
             if msg.media and isinstance(msg.media, MessageMediaWebPage):
                 continue
             info = resolve_media_info(msg)
-            if info:
-                if msg.id in cached_ids:
-                    continue
-                _, size, mime_type, filename, media_type, duration, width, height = info
-                file_data = {
-                    "id": msg.id,
-                    "name": filename,
-                    "size": size,
-                    "media_type": media_type,
-                    "mime_type": mime_type,
-                    "duration": duration,
-                    "width": width,
-                    "height": height,
-                    "caption": msg.message or None,
-                    "date": int(msg.date.timestamp()) if msg.date else None,
-                }
+            if info and msg.id not in by_id:
+                file_data = _file_data_from_msg(msg, info)
                 new_files.append(file_data)
-                _save_metadata_quiet(chat_id, msg.id, file_data)
+                merge(file_data)
+
         if not cached_files and not new_files:
             scan_limit = limit if limit is not None else 300
             full_files = await load_chat_files_full(client, chat_id, limit=scan_limit)
@@ -667,8 +709,20 @@ async def get_chat_files(request: Request, chat_id: int, limit: int = None):
                 "total_size_human": format_size(total_size),
                 "source": "full_scan"
             }
-        all_files = (cached_files or []) + new_files
-        all_files.sort(key=lambda x: x["id"])
+
+        # Pulihkan indeks yang hilang (terhapus backend lama / metadata file
+        # besar yang dulu tidak disimpan): merge scan terbatas pesan terakhir.
+        # File lama di luar jendela scan tetap dari cache; pemulihan penuh
+        # lewat POST /chat/{id}/refresh.
+        try:
+            for f in await _repair_scan_files(client, entity, chat_id, session):
+                merge(f)
+        except Exception as e:
+            print(f"[get_chat_files] repair scan gagal chat={chat_id} error={type(e).__name__}")
+        if recovered:
+            print(f"[get_chat_files] chat={chat_id} memulihkan {recovered} indeks listing")
+
+        all_files = sorted(by_id.values(), key=lambda x: x["id"])
         total_size = sum(f["size"] for f in all_files)
         return {
             "files": all_files,
@@ -677,7 +731,8 @@ async def get_chat_files(request: Request, chat_id: int, limit: int = None):
             "total_size_bytes": total_size,
             "total_size_human": format_size(total_size),
             "source": "cached_with_incremental",
-            "new_files_found": len(new_files)
+            "new_files_found": len(new_files),
+            "recovered_files": recovered
         }
     except HTTPException:
         raise
@@ -699,6 +754,7 @@ async def refresh_chat_files(request: Request, chat_id: int):
     files_cache.pop(cache_key, None)
     chat_total_size_cache.pop(cache_key, None)
     chat_has_files_cache.pop(cache_key, None)
+    repair_scan_cache.pop(cache_key, None)
     files = await load_chat_files_full(client, chat_id, limit=None)
     for f in files:
         _save_metadata_quiet(chat_id, f["id"], f)
