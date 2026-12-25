@@ -65,6 +65,85 @@ def _get_session_from_request_or_query(request: Request) -> str:
     raise HTTPException(status_code=401, detail="Telegram session not provided")
 
 
+# File besar memang hanya hidup di Telegram; metadata Firestore bukan syarat
+# streaming. Di atas batas ini metadata tidak disimpan ke Firestore sama sekali.
+FIRESTORE_METADATA_MAX_BYTES = 200 * 1024 * 1024
+
+
+def parse_range_header(range_header: Optional[str], file_size: int):
+    """Parse satu Range RFC 7233. Return (start, end) inklusif, atau None
+    kalau tidak ada range valid (serve full). Raise ValueError('unsatisfiable')
+    hanya kalau start >= file_size."""
+    if not range_header or not file_size:
+        return None
+    value = range_header.strip()
+    if not value.lower().startswith("bytes="):
+        return None
+    spec = value[6:].strip()
+    if "," in spec:
+        spec = spec.split(",", 1)[0].strip()
+    if "-" not in spec:
+        return None
+    start_s, _, end_s = spec.partition("-")
+    start_s, end_s = start_s.strip(), end_s.strip()
+    try:
+        if not start_s:
+            # Suffix range: bytes=-N -> N byte terakhir.
+            suffix = int(end_s)
+            if suffix <= 0:
+                return None
+            return (max(file_size - suffix, 0), file_size - 1)
+        start = int(start_s)
+        if start < 0:
+            return None
+        if start >= file_size:
+            raise ValueError("unsatisfiable")
+        end = int(end_s) if end_s else file_size - 1
+        if end < start:
+            return None
+        return (start, min(end, file_size - 1))
+    except ValueError as e:
+        if str(e) == "unsatisfiable":
+            raise
+        return None
+
+
+async def _resolve_stream_media(request: Request, chat_id: int, message_id: int):
+    """Ambil media langsung dari Telegram (entity + message), tanpa Firestore.
+    Return (client, info tuple resolve_media_info)."""
+    session = _get_session_from_request_or_query(request)
+    client = await get_telegram_client(session)
+    entity = await resolve_entity(client, chat_id)
+    if not entity:
+        print(f"[telegram-stream] chat tidak ditemukan chat={chat_id} msg={message_id}")
+        raise HTTPException(404, "Chat not found in Telegram")
+    try:
+        msg = await client.get_messages(entity, ids=message_id)
+    except Exception as e:
+        print(f"[telegram-stream] get_messages gagal chat={chat_id} msg={message_id} error={type(e).__name__}: {e}")
+        raise HTTPException(502, "Failed to fetch message from Telegram")
+    if not msg or getattr(msg, "media", None) is None:
+        print(f"[telegram-stream] message/media tidak ada chat={chat_id} msg={message_id}")
+        raise HTTPException(404, "Message or media not found in Telegram")
+    info = resolve_media_info(msg)
+    if not info:
+        print(f"[telegram-stream] media tidak bisa distream chat={chat_id} msg={message_id}")
+        raise HTTPException(404, "No streamable media in this message")
+    return client, info
+
+
+def _save_metadata_quiet(chat_id: int, message_id: int, file_data: dict):
+    """Simpan metadata listing ke Firestore hanya untuk file kecil; file besar
+    tidak menyentuh Firestore. Kegagalan tidak fatal dan tidak spam log."""
+    size = file_data.get("size") or 0
+    if size > FIRESTORE_METADATA_MAX_BYTES:
+        return
+    try:
+        save_file(chat_id, message_id, file_data)
+    except Exception as e:
+        print(f"[save_file] gagal chat={chat_id} msg={message_id} error={type(e).__name__}")
+
+
 def format_size(bytes_size: int) -> str:
     if not bytes_size:
         return "0 B"
@@ -572,19 +651,13 @@ async def get_chat_files(request: Request, chat_id: int, limit: int = None):
                     "date": int(msg.date.timestamp()) if msg.date else None,
                 }
                 new_files.append(file_data)
-                try:
-                    save_file(chat_id, msg.id, file_data)
-                except Exception as e:
-                    print(f"[save_file] fail incremental {msg.id}: {e}")
+                _save_metadata_quiet(chat_id, msg.id, file_data)
         if not cached_files and not new_files:
             scan_limit = limit if limit is not None else 300
             full_files = await load_chat_files_full(client, chat_id, limit=scan_limit)
             print(f"[get_chat_files] full_scan {chat_id}: {len(full_files)} files (limit={scan_limit})")
             for f in full_files:
-                try:
-                    save_file(chat_id, f["id"], f)
-                except Exception as e:
-                    print(f"[save_file] fail full {f['id']}: {e}")
+                _save_metadata_quiet(chat_id, f["id"], f)
             total_size = sum(f["size"] for f in full_files)
             return {
                 "files": full_files,
@@ -628,10 +701,7 @@ async def refresh_chat_files(request: Request, chat_id: int):
     chat_has_files_cache.pop(cache_key, None)
     files = await load_chat_files_full(client, chat_id, limit=None)
     for f in files:
-        try:
-            save_file(chat_id, f["id"], f)
-        except Exception as e:
-            print(f"[save_file] fail refresh {f['id']}: {e}")
+        _save_metadata_quiet(chat_id, f["id"], f)
     total_size = chat_total_size_cache.get(cache_key, 0)
     return {
         "files": files,
@@ -651,24 +721,13 @@ async def delete_file_metadata(chat_id: int, message_id: int):
 
 @router.head("/stream/{chat_id}/{message_id}")
 async def head_stream_file(request: Request, chat_id: int, message_id: int):
-    session = _get_session_from_request_or_query(request)
-    client = await get_telegram_client(session)
-    entity = await resolve_entity(client, chat_id)
-    if not entity:
-        raise HTTPException(404, "Chat not found")
-    msg = await client.get_messages(entity, ids=message_id)
-    if not msg:
-        delete_file(chat_id, message_id)
-        raise HTTPException(410, "File has been deleted")
-    info = resolve_media_info(msg)
-    if not info:
-        raise HTTPException(404, "No streamable media")
+    _, info = await _resolve_stream_media(request, chat_id, message_id)
     _, file_size, mime_type, _, _, _, _, _ = info
     return Response(
         status_code=200,
         headers={
             "Content-Type": mime_type,
-            "Content-Length": str(file_size) if file_size else "0",
+            "Content-Length": str(file_size or 0),
             "Accept-Ranges": "bytes",
         }
     )
@@ -676,90 +735,75 @@ async def head_stream_file(request: Request, chat_id: int, message_id: int):
 
 @router.get("/stream/{chat_id}/{message_id}")
 async def stream_file(request: Request, chat_id: int, message_id: int):
-    session = _get_session_from_request_or_query(request)
-    client = await get_telegram_client(session)
-    entity = await resolve_entity(client, chat_id)
-    if not entity:
-        raise HTTPException(404, "Chat not found")
-    msg = await client.get_messages(entity, ids=message_id)
-    if not msg:
-        delete_file(chat_id, message_id)
-        raise HTTPException(410, "File has been deleted")
-    info = resolve_media_info(msg)
-    if not info:
-        raise HTTPException(404, "No streamable media")
+    client, info = await _resolve_stream_media(request, chat_id, message_id)
     media_obj, file_size, mime_type, filename, media_type, duration, width, height = info
-    range_header = request.headers.get("range")
-    if range_header and range_header.startswith("bytes=") and file_size:
-        try:
-            range_val = range_header.replace("bytes=", "")
-            parts = range_val.split("-")
-            start_byte = int(parts[0])
-            end_byte = int(parts[1]) if parts[1] else file_size - 1
-            if start_byte >= file_size or end_byte >= file_size or start_byte > end_byte:
-                return Response(
-                    status_code=416,
-                    headers={"Content-Range": f"bytes */{file_size}"}
-                )
-            requested_bytes = end_byte - start_byte + 1
-            async def range_generator():
-                remaining = requested_bytes
-                async for chunk in client.iter_download(
-                    media_obj,
-                    offset=start_byte,
-                    limit=requested_bytes,
-                    request_size=512 * 1024,
-                ):
-                    if remaining <= 0:
-                        break
-                    if len(chunk) > remaining:
-                        chunk = chunk[:remaining]
-                    yield chunk
-                    remaining -= len(chunk)
-            return StreamingResponse(
-                range_generator(),
-                status_code=206,
-                media_type=mime_type,
-                headers={
-                    "Content-Range": f"bytes {start_byte}-{end_byte}/{file_size}",
-                    "Accept-Ranges": "bytes",
-                    "Content-Length": str(requested_bytes),
-                    "Cache-Control": "no-cache",
-                }
-            )
-        except Exception as e:
-            print(f"Range request error: {e}")
+    try:
+        byte_range = parse_range_header(request.headers.get("range"), file_size or 0)
+    except ValueError:
+        return Response(
+            status_code=416,
+            headers={"Content-Range": f"bytes */{file_size}", "Accept-Ranges": "bytes"},
+        )
+    if byte_range is not None:
+        start_byte, end_byte = byte_range
+        requested_bytes = end_byte - start_byte + 1
+
+        async def range_generator():
+            remaining = requested_bytes
+            async for chunk in client.iter_download(
+                media_obj,
+                offset=start_byte,
+                limit=requested_bytes,
+                request_size=512 * 1024,
+            ):
+                if remaining <= 0:
+                    break
+                if len(chunk) > remaining:
+                    chunk = chunk[:remaining]
+                yield chunk
+                remaining -= len(chunk)
+
+        return StreamingResponse(
+            range_generator(),
+            status_code=206,
+            media_type=mime_type,
+            headers={
+                "Content-Range": f"bytes {start_byte}-{end_byte}/{file_size}",
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(requested_bytes),
+                "Cache-Control": "no-cache",
+            }
+        )
+
     async def full_generator():
         async for chunk in client.iter_download(media_obj, request_size=512 * 1024):
             yield chunk
+
+    headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-cache"}
+    if file_size:
+        headers["Content-Length"] = str(file_size)
     return StreamingResponse(
         full_generator(),
         status_code=200,
         media_type=mime_type,
-        headers={"Accept-Ranges": "bytes", "Cache-Control": "no-cache"}
+        headers=headers
     )
 
 
 @router.get("/download/{chat_id}/{message_id}")
 async def download_file(request: Request, chat_id: int, message_id: int):
-    session = _get_session_from_request_or_query(request)
-    client = await get_telegram_client(session)
-    entity = await resolve_entity(client, chat_id)
-    if not entity:
-        raise HTTPException(404, "Chat not found")
-    msg = await client.get_messages(entity, ids=message_id)
-    if not msg:
-        delete_file(chat_id, message_id)
-        raise HTTPException(410, "File has been deleted")
-    info = resolve_media_info(msg)
-    if not info:
-        raise HTTPException(404, "No downloadable media")
-    media_obj, _, mime_type, filename, _, _, _, _ = info
+    client, info = await _resolve_stream_media(request, chat_id, message_id)
+    media_obj, file_size, mime_type, filename, _, _, _, _ = info
+
     async def generate():
         async for chunk in client.iter_download(media_obj, request_size=512 * 1024):
             yield chunk
+
+    headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+    if file_size:
+        headers["Content-Length"] = str(file_size)
     return StreamingResponse(
         generate(),
         media_type=mime_type,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+        headers=headers
     )
